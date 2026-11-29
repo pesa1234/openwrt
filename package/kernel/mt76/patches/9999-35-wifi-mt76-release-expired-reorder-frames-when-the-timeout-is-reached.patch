@@ -1,0 +1,31 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 20:18:08 +0100
+Subject: [PATCH] wifi: mt76: release expired reorder frames when the timeout
+ is reached
+
+The reorder work is queued mt76_aggr_tid_to_timeo() jiffies after the
+first frame is buffered behind a hole, but the expiry check releases
+only frames whose timeout has strictly passed. When the work runs on the
+expiry jiffy, which with a low HZ is the common case, nothing is
+released and the work is queued again for a full timeout. A frame lost
+without a following BAR then holds the TID for about twice the intended
+time: at HZ=100, 200 ms instead of 100 ms for best effort and 80 ms
+instead of 40 ms for video and voice.
+
+Treat the timeout as expired once it is reached.
+
+Taken from https://github.com/OddBlueDog/openwrt (branch milkflint-25.12,
+package/kernel/mt76/patches/0006-wifi-mt76-release-expired-reorder-frames-when-the-ti.patch),
+adapted to mt76 10be1829 and this tree's patches.
+---
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -86,7 +86,7 @@ mt76_rx_aggr_check_release(struct mt76_rx_tid *tid, struct sk_buff_head *frames)
+ 
+ 		nframes--;
+ 		status = (struct mt76_rx_status *)skb->cb;
+-		if (!time_after32(jiffies,
++		if (time_before32(jiffies,
+ 				  status->reorder_time +
+ 				  mt76_aggr_tid_to_timeo(tid->num)))
+ 			continue;
