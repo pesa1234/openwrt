@@ -21,6 +21,11 @@ Share it as one CAKE would:
   with other traffic would find them empty; the watchdog wakes it for
   that. A flow held to a small share empties its queue between packets,
   and keeps its place meanwhile.
+- A sub-cake that used less than a quarter of its share lately lets
+  its flows go as soon as it runs out of packets. Its flows are light
+  ones, the ACKs of downloads or a tunnel spread over the tx queues by
+  its inner flows: kept, they would turn bulk on their next packet and
+  count against their hosts, where one CAKE would let them go.
 - A new share rescales what the shaper already waits for.
 - A cake_mq destroyed before its sub-cakes (replaced by another
   multi-queue qdisc) gives each a copy of the config without the tables.
@@ -31,11 +36,20 @@ over the sub-cakes, got 10.0 against 8.5 Mbit/s up and 34.8 against
 29.0 Mbit/s down, where the equal split gave 5.2 against 14.3 and 22.6
 against 42.5.
 
+Up, with a WireGuard tunnel whose packets spread over the 16 queues by
+their inner flows: the host behind the tunnel, with one more flow of
+its own, got 41-43% against a host with four flows, where it got
+25-42% while its light flows still turned bulk, and 49% with one CAKE;
+two hosts beside the tunnel got 7.7 against 7.6-7.8 Mbit/s up, and
+21.0-21.8 against 23.2-25.3 Mbit/s down.
+
 The tins of a sub-cake bid together: across sub-cakes, a Bulk tin flow
 weighs as much as a Best Effort one.
+A flow spread over several sub-cakes, as a tunnel's outer flow, counts
+once in each where it is bulk: its host's other flows bid less.
 ---
- net/sched/sch_cake.c | 638 ++++++++++++++++++++++++++++++++++++++++++++---------
- 1 file changed, 539 insertions(+), 99 deletions(-)
+ net/sched/sch_cake.c | 659 +++++++++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 560 insertions(+), 99 deletions(-)
 
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
@@ -361,7 +375,7 @@ weighs as much as a Best Effort one.
  	}
  
  	if (q->buffer_used > q->buffer_max_used)
-@@ -2017,6 +2174,242 @@ static void cake_clear_tin(struct Qdisc
+@@ -2017,6 +2174,255 @@ static void cake_clear_tin(struct Qdisc
  			kfree_skb_reason(skb, SKB_DROP_REASON_QUEUE_PURGE);
  }
  
@@ -419,13 +433,25 @@ weighs as much as a Best Effort one.
 + * the rotations: four full-size packets at its share, from 2 to 100 ms. A
 + * flow held to a small share empties its queue between packets, and still
 + * uses all of it.
++ *
++ * A sub-cake that used less than a quarter of its share lately holds no
++ * such flow, only light ones: the ACKs of downloads, a tunnel's packets
++ * spread over the tx queues by their inner flows. Kept, such a flow turns
++ * bulk on its next packet, its deficit spent, and counts against its host
++ * as long as its packets come faster than the wait; one CAKE busy with
++ * other traffic would let it go before then. Its flows go at once: 0.
 + */
 +static u64 cake_mq_idle_time(const struct cake_sched_data *q)
 +{
++	const struct cake_sched_config *cfg = q->config;
 +	u64 t = 100 * NSEC_PER_MSEC;
 +
-+	if (q->mq_rate)
++	if (q->mq_rate) {
++		if (q->mq_idx < cfg->mq_ntxqs &&
++		    READ_ONCE(cfg->mq_txqs[q->mq_idx].usage) < q->mq_rate >> 2)
++			return 0;
 +		t = div64_u64(4ULL * 1514 * NSEC_PER_SEC, q->mq_rate);
++	}
 +	return clamp_t(u64, t, 2 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
 +}
 +
@@ -513,9 +539,10 @@ weighs as much as a Best Effort one.
 +			continue;
 +
 +		bytes = READ_ONCE(o->mq_bytes);
-+		t->usage = cake_mq_ewma(t->usage,
++		WRITE_ONCE(t->usage,
++			   cake_mq_ewma(t->usage,
 +					bytes > t->bytes ? bytes - t->bytes : 0,
-+					now - last);
++					now - last));
 +		t->bytes = bytes;
 +
 +		if (!READ_ONCE(other->q.qlen) &&
@@ -604,7 +631,7 @@ weighs as much as a Best Effort one.
  static struct sk_buff *cake_dequeue(struct Qdisc *sch)
  {
  	struct cake_sched_data *q = qdisc_priv(sch);
-@@ -2031,59 +2424,39 @@ static struct sk_buff *cake_dequeue(stru
+@@ -2031,59 +2437,39 @@ static struct sk_buff *cake_dequeue(stru
  	u64 delay;
  	u32 len;
  
@@ -685,7 +712,7 @@ weighs as much as a Best Effort one.
  	}
  
  begin:
-@@ -2093,6 +2466,8 @@ begin:
+@@ -2093,6 +2479,8 @@ begin:
  		u64 next = min(ktime_to_ns(q->time_next_packet),
  			       ktime_to_ns(q->failsafe_next_packet));
  
@@ -694,7 +721,7 @@ weighs as much as a Best Effort one.
  		sch->qstats.overlimits++;
  		qdisc_watchdog_schedule_ns(&q->watchdog, next);
  		return NULL;
-@@ -2203,7 +2578,15 @@ retry:
+@@ -2203,7 +2591,15 @@ retry:
  			}
  		}
  
@@ -711,7 +738,7 @@ weighs as much as a Best Effort one.
  		list_move_tail(&flow->flowchain, &b->old_flows);
  
  		goto retry;
-@@ -2214,45 +2597,7 @@ retry:
+@@ -2214,45 +2610,7 @@ retry:
  		skb = cake_dequeue_one(sch);
  		if (!skb) {
  			/* this queue was actually empty */
@@ -758,7 +785,7 @@ weighs as much as a Best Effort one.
  			goto begin;
  		}
  
-@@ -2302,6 +2647,8 @@ retry:
+@@ -2302,6 +2660,8 @@ retry:
  		u64 next = min(ktime_to_ns(q->time_next_packet),
  			       ktime_to_ns(q->failsafe_next_packet));
  
@@ -767,23 +794,31 @@ weighs as much as a Best Effort one.
  		qdisc_watchdog_schedule_ns(&q->watchdog, next);
  	} else if (!sch->q.qlen) {
  		int i;
-@@ -2317,6 +2664,15 @@ retry:
+@@ -2317,6 +2677,23 @@ retry:
  				break;
  			}
  		}
 +
-+		/* cake_mq: look again once it has stayed empty */
++		/* cake_mq: a light sub-cake lets its flows go now, another
++		 * looks again once it has stayed empty
++		 */
 +		if (cfg->is_shared) {
++			u64 idle = cake_mq_idle_time(q);
++
 +			WRITE_ONCE(q->mq_drained, ktime_to_ns(now));
-+			q->mq_drain_pending = true;
-+			qdisc_watchdog_schedule_ns(&q->watchdog,
-+						   ktime_to_ns(now) +
-+						   cake_mq_idle_time(q));
++			if (!idle) {
++				cake_mq_retire(q, now);
++			} else {
++				q->mq_drain_pending = true;
++				qdisc_watchdog_schedule_ns(&q->watchdog,
++							   ktime_to_ns(now) +
++							   idle);
++			}
 +		}
  	}
  
  	if (q->overflow_timeout)
-@@ -2335,6 +2691,10 @@ static void cake_reset(struct Qdisc *sch
+@@ -2335,6 +2712,10 @@ static void cake_reset(struct Qdisc *sch
  
  	for (c = 0; c < CAKE_MAX_TINS; c++)
  		cake_clear_tin(sch, c);
@@ -794,7 +829,7 @@ weighs as much as a Best Effort one.
  }
  
  static const struct nla_policy cake_policy[TCA_CAKE_MAX + 1] = {
-@@ -2656,6 +3016,12 @@ static void cake_reconfigure(struct Qdis
+@@ -2656,6 +3037,12 @@ static void cake_reconfigure(struct Qdis
  	struct cake_sched_config *q = qd->config;
  
  	cake_configure_rates(sch, qd->config->rate_bps, false);
@@ -807,7 +842,7 @@ weighs as much as a Best Effort one.
  
  	if (q->buffer_config_limit) {
  		qd->buffer_limit = q->buffer_config_limit;
-@@ -2928,13 +3294,30 @@ static int cake_init(struct Qdisc *sch,
+@@ -2928,13 +3315,30 @@ static int cake_init(struct Qdisc *sch,
  	return 0;
  }
  
@@ -839,7 +874,7 @@ weighs as much as a Best Effort one.
  	cake_reconfigure(sch);
  }
  
-@@ -3289,9 +3672,48 @@ struct cake_mq_sched {
+@@ -3289,9 +3693,48 @@ struct cake_mq_sched {
  	struct cake_sched_config cake_config;
  };
  
@@ -888,7 +923,7 @@ weighs as much as a Best Effort one.
  }
  
  static int cake_mq_init(struct Qdisc *sch, struct nlattr *opt,
-@@ -3309,6 +3731,16 @@ static int cake_mq_init(struct Qdisc *sc
+@@ -3309,6 +3752,16 @@ static int cake_mq_init(struct Qdisc *sc
  			return ret;
  	}
  
@@ -905,7 +940,7 @@ weighs as much as a Best Effort one.
  	ret = mq_init_common(sch, opt, extack, &cake_qdisc_ops);
  	if (ret)
  		return ret;
-@@ -3340,6 +3772,14 @@ static int cake_mq_change(struct Qdisc *
+@@ -3340,6 +3793,14 @@ static int cake_mq_change(struct Qdisc *
  	if (ret)
  		return ret;
  
