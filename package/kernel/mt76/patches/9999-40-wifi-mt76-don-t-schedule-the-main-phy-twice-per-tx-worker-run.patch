@@ -1,0 +1,29 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 21:25:54 +0100
+Subject: [PATCH] wifi: mt76: don't schedule the main phy twice per tx worker
+ run
+
+Since "add multi-radio support to tx scheduling", mt76_tx_worker_run()
+schedules dev->phy explicitly before walking dev->phys[]. On drivers
+without radio phys, dev->phys[MT_BAND0] is dev->phy itself, so band 0
+got a second, mostly empty scheduling pass over all ACs on every run,
+and the other bands waited behind it.
+
+Skip dev->phy in the loop.
+
+Taken from https://github.com/OddBlueDog/openwrt (branch milkflint-25.12,
+package/kernel/mt76/patches/0022-wifi-mt76-don-t-schedule-the-main-phy-twice-per-tx-w.patch),
+adapted to mt76 10be1829 and this tree's patches.
+---
+--- a/tx.c
++++ b/tx.c
+@@ -897,7 +897,8 @@ void mt76_tx_worker_run(struct mt76_dev *dev)
+ 	mt76_txq_schedule_all(&dev->phy);
+ 	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
+ 		phy = dev->phys[i];
+-		if (!phy)
++		/* without radio phys, phys[0] is dev->phy, scheduled above */
++		if (!phy || phy == &dev->phy)
+ 			continue;
+ 
+ 		mt76_txq_schedule_all(phy);
