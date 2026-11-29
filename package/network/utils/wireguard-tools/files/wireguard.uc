@@ -161,8 +161,16 @@ function proto_setup(proto) {
 
 	let iface = proto.iface;
 	let config = proto.config;
+	let txqueues = int(config.txqueues);
 
-	system(sprintf('ip link add dev %s type wireguard 2>/dev/null || true', iface));
+	// A multiqueue qdisc such as cake_mq runs one child per tx queue, so
+	// that the queues are shaped in parallel. A device's queues are fixed
+	// when it is created: a new value takes the interface down and up.
+	if (txqueues > 1)
+		system(sprintf('ip link add dev %s numtxqueues %d type wireguard 2>/dev/null || true',
+			iface, txqueues > 64 ? 64 : txqueues));
+	else
+		system(sprintf('ip link add dev %s type wireguard 2>/dev/null || true', iface));
 
 	if (config.mtu)
 		system(sprintf('ip link set mtu %d dev %s', int(config.mtu), iface));
