@@ -1,0 +1,48 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Mon, 19 Oct 2026 23:32:10 +0100
+Subject: [PATCH] wifi: mt76: keep txqs scheduled while a reset or off-channel
+ time skips them
+
+mt76_txq_schedule_list() skipped a txq whose phy was resetting or off
+channel without returning it to mac80211. ieee80211_next_txq() had
+already taken it off the active list, and mac80211 only schedules it
+again when a new frame is queued for it.
+
+__mt76_set_channel() schedules the tx worker right after going off
+channel, so every software scan (a scan from LuCI, ACS) took each txq
+with frames waiting off the list. The frames then waited, after the
+radio was back on its channel, for the next frame of the same TID: up to
+TCP's retransmit timeout, or for good for the last packets of a flow.
+The same held for frames queued when an L1 or full reset began.
+
+Return the txq before skipping it, as the tx path already does when the
+hardware queue is stopped. ieee80211_next_txq()'s schedule round ends
+the pass when it comes up again. The skips for a missing wcid or one on
+another hw are left as they are: those stations are being removed.
+
+Taken from https://github.com/OddBlueDog/openwrt (branch milkflint-25.12,
+package/kernel/mt76/patches/0077-wifi-mt76-keep-txqs-scheduled-while-a-reset-or-off-c.patch),
+adapted to mt76 10be1829 and this tree's patches.
+---
+--- a/tx.c
++++ b/tx.c
+@@ -646,8 +646,18 @@ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ 			continue;
+ 
+ 		phy = wcid_phy;
+-		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)
++		/*
++		 * ieee80211_next_txq() took the txq off the active list, and
++		 * mac80211 only puts it back when a new frame is queued for it.
++		 * Return it, or what is queued now waits after the reset or the
++		 * off-channel time for the next frame of the same TID, which
++		 * may never come. The schedule round ends the pass when it
++		 * comes up again.
++		 */
++		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel) {
++			ieee80211_return_txq(phy->hw, txq, false);
+ 			continue;
++		}
+ 
+ 		q = phy->q_tx[qid];
+ 
