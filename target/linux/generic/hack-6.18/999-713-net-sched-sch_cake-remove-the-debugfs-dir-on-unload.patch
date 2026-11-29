@@ -1,0 +1,26 @@
+Subject: [PATCH] net/sched: sch_cake: remove the debugfs dir on unload
+
+710 declares a local cake_mq_debugfs in cake_module_init(), so the
+static one that cake_module_exit() removes stays NULL. The "cake_mq"
+dir and its sync_time_ns file outlive the module, pointing at its freed
+g_sync_time_ns, and a module loaded again finds the dir there ("debugfs:
+'cake_mq' already exists in '/'") and exposes no file of its own.
+
+Assign the static one.
+
+Fixes: 710-net-sched-sch_cake-configure-sync_time-via-debugfs.patch
+---
+ net/sched/sch_cake.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -3839,7 +3839,7 @@ static int __init cake_module_init(void)
+ 	if (ret) {
+ 		unregister_qdisc(&cake_qdisc_ops);
+ 	} else {
+-		struct dentry *cake_mq_debugfs = debugfs_create_dir("cake_mq", NULL);
++		cake_mq_debugfs = debugfs_create_dir("cake_mq", NULL);
+ 
+ 		debugfs_create_u64("sync_time_ns", 0644, cake_mq_debugfs, &g_sync_time_ns);
+ 	}
