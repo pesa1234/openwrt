@@ -1,0 +1,39 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 20:46:36 +0000
+Subject: [PATCH] wifi: mt76: connac: keep a VHT station's short GI across tx
+ statuses
+
+A tx status reports the rate without its guard interval. For HT the
+short GI flag is carried over from the station's rate, as the station
+poll last read it from the WTBL, and for HE the GI is. For VHT the flags
+were set to RATE_INFO_FLAGS_VHT_MCS alone, so every status turned a VHT
+station's rate to long GI until the next poll.
+
+With the PPDU tx statuses of MediaTek's patch 0022 in this tree, every
+PPDU updates the rate, and the poll runs every 500 ms, so a VHT station
+is reported at long GI nearly all the time. mac80211 also
+takes that rate for AQL's airtime estimate, which was about 10% too long
+for such a station.
+
+Keep the short GI flag for VHT as for HT.
+
+Taken from https://github.com/OddBlueDog/openwrt (branch milkflint-25.12,
+package/kernel/mt76/patches/0141-wifi-mt76-connac-keep-a-VHT-station-s-short-GI-acros.patch),
+adapted to mt76 10be1829 and this tree's patches.
+---
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -726,6 +726,13 @@ bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			return false;
+ 
+ 		rate.flags = RATE_INFO_FLAGS_VHT_MCS;
++		/*
++		 * The status carries no guard interval: as for HT and HE, keep
++		 * what the station poll last read, or every status turns a VHT
++		 * station's rate to long GI until the next poll.
++		 */
++		if (wcid->rate.flags & RATE_INFO_FLAGS_SHORT_GI)
++			rate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+ 		break;
+ 	case MT_PHY_TYPE_HE_SU:
+ 	case MT_PHY_TYPE_HE_EXT_SU:
