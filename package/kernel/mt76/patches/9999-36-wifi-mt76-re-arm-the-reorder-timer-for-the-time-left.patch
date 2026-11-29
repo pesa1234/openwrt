@@ -1,0 +1,105 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Mon, 19 Oct 2026 23:36:58 +0100
+Subject: [PATCH] wifi: mt76: re-arm the reorder timer for the time left
+
+When the reorder work finds frames that haven't waited long enough, it
+queues itself again for a full timeout from now. But the work may have
+been queued for an earlier hole, since filled: queueing it for a new hole
+while it is pending doesn't move it. A frame buffered 60 ms after the
+work was queued is then looked at after 40 ms and again 100 ms later, so
+it waits about 140 ms instead of 100.
+
+Have mt76_rx_aggr_check_release() return how long until the next
+buffered frame has waited long enough, and re-arm the work for that, as
+mac80211's own reorder timer does.
+
+Taken from https://github.com/OddBlueDog/openwrt (branch milkflint-25.12,
+package/kernel/mt76/patches/0079-wifi-mt76-re-arm-the-reorder-timer-for-the-time-left.patch),
+adapted to mt76 10be1829 and this tree's patches.
+---
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -62,15 +62,21 @@ mt76_rx_aggr_release_head(struct mt76_rx_tid *tid, struct sk_buff_head *frames)
+ 	}
+ }
+ 
+-static void
++/*
++ * Release what waited long enough behind a hole. Returns how long until the
++ * next buffered frame has waited long enough, or 0 if nothing is left.
++ */
++static unsigned long
+ mt76_rx_aggr_check_release(struct mt76_rx_tid *tid, struct sk_buff_head *frames)
+ {
++	unsigned long timeo = mt76_aggr_tid_to_timeo(tid->num);
+ 	struct mt76_rx_status *status;
+ 	struct sk_buff *skb;
+ 	int start, idx, nframes;
++	u32 next = 0;
+ 
+ 	if (!tid->nframes)
+-		return;
++		return 0;
+ 
+ 	mt76_rx_aggr_release_head(tid, frames);
+ 
+@@ -86,15 +92,24 @@ mt76_rx_aggr_check_release(struct mt76_rx_tid *tid, struct sk_buff_head *frames)
+ 
+ 		nframes--;
+ 		status = (struct mt76_rx_status *)skb->cb;
+-		if (time_before32(jiffies,
+-				  status->reorder_time +
+-				  mt76_aggr_tid_to_timeo(tid->num)))
++		if (time_before32(jiffies, status->reorder_time + timeo)) {
++			u32 left = status->reorder_time + timeo - (u32)jiffies;
++
++			/* a later frame may still release this one: early, not late */
++			if (!next || left < next)
++				next = left;
+ 			continue;
++		}
+ 
+ 		mt76_rx_aggr_release_frames(tid, frames, status->seqno);
+ 	}
+ 
+ 	mt76_rx_aggr_release_head(tid, frames);
++
++	if (!tid->nframes)
++		return 0;
++
++	return next ?: timeo;
+ }
+ 
+ static void
+@@ -104,21 +119,26 @@ mt76_rx_aggr_reorder_work(struct work_struct *work)
+ 					       reorder_work.work);
+ 	struct mt76_dev *dev = tid->dev;
+ 	struct sk_buff_head frames;
+-	int nframes;
++	unsigned long next;
+ 
+ 	__skb_queue_head_init(&frames);
+ 
+ 	local_bh_disable();
+ 	rcu_read_lock();
+ 
++	/*
++	 * Look again when the oldest frame left has waited long enough, not a
++	 * full timeout from now: the work may have been queued for an earlier
++	 * hole (queueing it again while pending doesn't move it), so that
++	 * frame has already waited part of its time.
++	 */
+ 	spin_lock(&tid->lock);
+-	mt76_rx_aggr_check_release(tid, &frames);
+-	nframes = tid->nframes;
++	next = mt76_rx_aggr_check_release(tid, &frames);
+ 	spin_unlock(&tid->lock);
+ 
+-	if (nframes)
++	if (next)
+ 		ieee80211_queue_delayed_work(tid->dev->hw, &tid->reorder_work,
+-					     mt76_aggr_tid_to_timeo(tid->num));
++					     next);
+ 	mt76_rx_complete(dev, &frames, NULL);
+ 
+ 	rcu_read_unlock();
