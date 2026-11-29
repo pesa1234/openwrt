@@ -15,7 +15,7 @@ Fixes: 710-net-sched-sch_cake-configure-sync_time-via-debugfs.patch
 
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -3839,7 +3839,7 @@ static int __init cake_module_init(void)
+@@ -3844,7 +3844,7 @@ static int __init cake_module_init(void)
  	if (ret) {
  		unregister_qdisc(&cake_qdisc_ops);
  	} else {

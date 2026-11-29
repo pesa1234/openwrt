@@ -34,8 +34,8 @@ against 42.5.
 The tins of a sub-cake bid together: across sub-cakes, a Bulk tin flow
 weighs as much as a Best Effort one.
 ---
- net/sched/sch_cake.c | 633 ++++++++++++++++++++++++++++++++++++++++++++-----------
- 1 file changed, 534 insertions(+), 99 deletions(-)
+ net/sched/sch_cake.c | 638 ++++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 539 insertions(+), 99 deletions(-)
 
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
@@ -500,7 +500,7 @@ weighs as much as a Best Effort one.
 +		struct cake_mq_txq *t = &cfg->mq_txqs[ntx];
 +		struct cake_sched_data *o;
 +		struct Qdisc *other;
-+		u64 bytes;
++		u64 bytes, orate;
 +
 +		t->active = false;
 +		t->saturated = false;
@@ -523,9 +523,9 @@ weighs as much as a Best Effort one.
 +			continue;
 +
 +		t->active = true;
++		orate = READ_ONCE(o->mq_rate);
 +		t->saturated = (s64)(now - READ_ONCE(o->mq_held)) < CAKE_MQ_TAU &&
-+			       t->usage >= READ_ONCE(o->mq_rate) -
-+					   (READ_ONCE(o->mq_rate) >> 2);
++			       t->usage >= orate - (orate >> 2);
 +		t->bid = READ_ONCE(o->mq_weight) ?: CAKE_MQ_UNIT;
 +		active++;
 +		all_bids += t->bid;
@@ -679,7 +679,7 @@ weighs as much as a Best Effort one.
 +		if (share != q->mq_rate) {
 +			cake_mq_rescale_waits(q, now, q->mq_rate, share);
 +			cake_configure_rates(sch, share, true);
-+			q->mq_rate = share;
++			WRITE_ONCE(q->mq_rate, share);
  		}
 +		q->active_queues = READ_ONCE(cfg->shared_active_queues);
  	}
@@ -794,15 +794,20 @@ weighs as much as a Best Effort one.
  }
  
  static const struct nla_policy cake_policy[TCA_CAKE_MAX + 1] = {
-@@ -2656,6 +3016,7 @@ static void cake_reconfigure(struct Qdis
+@@ -2656,6 +3016,12 @@ static void cake_reconfigure(struct Qdis
  	struct cake_sched_config *q = qd->config;
  
  	cake_configure_rates(sch, qd->config->rate_bps, false);
-+	qd->mq_rate = qd->config->rate_bps;
++	/* cake_mq: the waits the shaper has running were worked out at the
++	 * share; they go on at the whole rate, the sync shares it out again
++	 */
++	if (q->is_shared && qd->mq_rate && qd->mq_rate != q->rate_bps)
++		cake_mq_rescale_waits(qd, ktime_get(), qd->mq_rate, q->rate_bps);
++	WRITE_ONCE(qd->mq_rate, q->rate_bps);
  
  	if (q->buffer_config_limit) {
  		qd->buffer_limit = q->buffer_config_limit;
-@@ -2928,13 +3289,30 @@ static int cake_init(struct Qdisc *sch,
+@@ -2928,13 +3294,30 @@ static int cake_init(struct Qdisc *sch,
  	return 0;
  }
  
@@ -834,7 +839,7 @@ weighs as much as a Best Effort one.
  	cake_reconfigure(sch);
  }
  
-@@ -3289,9 +3667,48 @@ struct cake_mq_sched {
+@@ -3289,9 +3672,48 @@ struct cake_mq_sched {
  	struct cake_sched_config cake_config;
  };
  
@@ -883,7 +888,7 @@ weighs as much as a Best Effort one.
  }
  
  static int cake_mq_init(struct Qdisc *sch, struct nlattr *opt,
-@@ -3309,6 +3726,16 @@ static int cake_mq_init(struct Qdisc *sc
+@@ -3309,6 +3731,16 @@ static int cake_mq_init(struct Qdisc *sc
  			return ret;
  	}
  
@@ -900,7 +905,7 @@ weighs as much as a Best Effort one.
  	ret = mq_init_common(sch, opt, extack, &cake_qdisc_ops);
  	if (ret)
  		return ret;
-@@ -3340,6 +3767,14 @@ static int cake_mq_change(struct Qdisc *
+@@ -3340,6 +3772,14 @@ static int cake_mq_change(struct Qdisc *
  	if (ret)
  		return ret;
  
