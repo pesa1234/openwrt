@@ -1,0 +1,51 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] net/sched: sch_cake: sift the overflow heap all the way down
+
+cake_heapify() moves an entry down the overflow heap while one of its
+children has a longer backlog. After a swap it compares the next
+children with mb, which by then holds the backlog of the child that
+went up, not that of the entry going down. Below a valid heap no child
+is longer than its parent, so the entry stops one level down, above
+children that may be longer than it.
+
+cake_drop() runs cake_heapify() on the root after each drop, and
+cake_dequeue_one() on a queue's entry after each dequeue from it. So
+once the heap is built, a queue that gets shorter goes down one level
+only, the heap drifts away from the backlogs, and cake_drop() picks a
+queue that is not the longest. In a model of the heap with 40 flows and
+random enqueues and dequeues, 9% of the drops took a queue up to 4%
+shorter than the longest.
+
+Compare the children with the backlog of the entry being sifted.
+
+Fixes: 046f6fd5daef ("sched: Add Common Applications Kept Enhanced (cake) qdisc")
+
+Taken from https://github.com/OddBlueDog/openwrt (branch milkflint-25.12,
+target/linux/generic/pending-6.12/760-01-net-sched-sch_cake-MilkFlint-changes.patch,
+where it comes from cake/ commit d2945dd19f2b).
+---
+ net/sched/sch_cake.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -1477,7 +1477,7 @@ static void cake_heapify(struct cake_sch
+ {
+ 	static const u32 a = CAKE_MAX_TINS * CAKE_QUEUES;
+ 	u32 mb = cake_heap_get_backlog(q, i);
+-	u32 m = i;
++	u32 ib = mb, m = i;
+ 
+ 	while (m < a) {
+ 		u32 l = m + m + 1;
+@@ -1504,6 +1504,10 @@ static void cake_heapify(struct cake_sch
+ 		if (m != i) {
+ 			cake_heap_swap(q, i, m);
+ 			i = m;
++			/* the next children are compared with the entry going
++			 * down, not with the child that went up in its place
++			 */
++			mb = ib;
+ 		} else {
+ 			break;
+ 		}
