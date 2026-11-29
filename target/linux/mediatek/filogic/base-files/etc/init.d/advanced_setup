@@ -7,15 +7,32 @@ DEFAULT_STARTUP_DELAY=30
 
 extra_command "runtime_atf" "Show runtime ATF/WATF state"
 extra_command "run_deferred" "Run the deferred boot-time setup"
+extra_command "rps_apply" "Set RPS again for every network device"
+extra_command "rps_dev" "Set RPS for a network device created after the setup"
+
+# A VPN tunnel, whatever its name: WireGuard hands what it decrypts to the
+# stack from one NAPI per peer, OpenVPN DCO (ovpn) from its GRO cells, and a
+# tun device (OpenVPN, userspace WireGuard) from the one process writing it,
+# each on one CPU at a time. Steering spreads what follows: ingress shaping,
+# NAT, forwarding. /etc/hotplug.d/net/30-advanced-rps checks the same.
+vpn_dev()
+{
+	grep -qsxE 'DEVTYPE=(wireguard|ovpn)' "/sys/class/net/$1/uevent" ||
+		[ -e "/sys/class/net/$1/tun_flags" ]
+}
 
 
 smp_mt76() {
 OPTIMIZED_FOR="$1"
+# rps_apply, rps_dev: RPS only, for every device or for the one in $3
+RPS_ONLY="$2"
+ONLY_DEV="$3"
 CPU_LIST=`cat /proc/interrupts | sed -n '1p'`
 NUM_OF_CPU=0; for i in $CPU_LIST; do NUM_OF_CPU=`expr $NUM_OF_CPU + 1`; done;
 DEFAULT_RPS=0
 
 RPS_IF_LIST=""
+VPN_IF_LIST=""
 NUM_WIFI_CARD=0
 WIFI_RADIO1=0
 WIFI_RADIO2=0
@@ -39,6 +56,9 @@ get_if_info()
 		[[ "$vif" == "lan"* ]] || [[ "$vif" == "wan"* ]] || \
 		[[ "$vif" == "wlan"* ]] || [[ "$vif" == "phy"* ]]; then
 			RPS_IF_LIST="$RPS_IF_LIST $vif"
+		elif vpn_dev "$vif"; then
+			RPS_IF_LIST="$RPS_IF_LIST $vif"
+			VPN_IF_LIST="$VPN_IF_LIST $vif"
 		fi
 	done;
 	logger -s "smp_affinity: RPS_IF_LIST = $RPS_IF_LIST"
@@ -371,6 +391,7 @@ gl_mt6000()
 	BRIDGE_MEMBERS=$(echo $BRIDGE_MEMBERS | tr ' ' '\n' | sort -u | tr '\n' ' ')
 	
 	logger -s "smp_affinity: WAN_IF_LIST = $WAN_IF_LIST"
+	logger -s "smp_affinity: VPN_IF_LIST = $VPN_IF_LIST"
 	logger -s "smp_affinity: BRIDGE_LIST = $BRIDGE_MEMBERS"
 	logger -s "smp_affinity: WIFI_IF_LIST = $WIFI_IF_LIST"
 	
@@ -393,10 +414,12 @@ gl_mt6000()
 		CPU2_RPS="$WIFI_IF_LIST"
 		CPU3_RPS="$WIFI_IF_LIST"
 	elif  [ "$rps_type" = "2" ]; then
+		# VPN tunnels go where the WAN goes, off the CPU that takes
+		# the WAN's RX IRQ.
 		CPU0_RPS="$BRIDGE_MEMBERS $WIFI_IF_LIST"
-		CPU1_RPS="$WAN_IF_LIST $WIFI_IF_LIST"
-		CPU2_RPS="$WAN_IF_LIST $WIFI_IF_LIST"
-		CPU3_RPS="$WAN_IF_LIST $WIFI_IF_LIST"
+		CPU1_RPS="$WAN_IF_LIST $VPN_IF_LIST $WIFI_IF_LIST"
+		CPU2_RPS="$WAN_IF_LIST $VPN_IF_LIST $WIFI_IF_LIST"
+		CPU3_RPS="$WAN_IF_LIST $VPN_IF_LIST $WIFI_IF_LIST"
 	fi
 
 }
@@ -683,6 +706,14 @@ VAR_PREFIX="autogen"
 get_if_info
 setup_model
 
+# rps_dev: the policy is worked out for every device, applied to one
+if [ -n "$ONLY_DEV" ]; then
+	case " $RPS_IF_LIST " in
+		*" $ONLY_DEV "*) RPS_IF_LIST="$ONLY_DEV" ;;
+		*) return 1 ;;
+	esac
+fi
+
 rps_setting=$(uci get network.globals.packet_steering 2>/dev/null)
 rps_type=$(uci get advanced.@advanced_packet_steering[0].advanced_packet_steering_enable 2>/dev/null)
 rps_setting="${rps_setting:-1}"
@@ -701,8 +732,40 @@ else
 fi
 
 
-set_smp_affinity
+[ -n "$RPS_ONLY" ] || set_smp_affinity
 #end of file
+}
+
+# RPS only: the setup's log, the IRQs and the WED firewall rules stay as they
+# are.
+rps_quiet()
+{
+	logger() { [ "$1" = "-s" ] || command logger "$@"; }
+	iptables() { :; }
+	ip6tables() { :; }
+}
+
+# With "Network > Global network options" packet steering off, the generic
+# /usr/libexec/network/packet-steering.uc turns RPS off on every network,
+# firewall or interface event. /usr/libexec/platform/packet-steering.sh runs
+# in its place and calls this to set this setup's RPS again.
+rps_apply()
+{
+	[ -f "$STARTUP_MARKER" ] || return 0
+	rps_quiet
+	smp_mt76 "" 1
+}
+
+# A device created after the deferred setup, as a VPN tunnel at each start or
+# the Wi-Fi interfaces at a wifi reload, starts with RPS off: give it what
+# smp_mt76 gives its kind. Called by /etc/hotplug.d/net/30-advanced-rps.
+rps_dev()
+{
+	[ -n "$1" ] && [ -d "/sys/class/net/$1" ] || return 0
+	[ -f "$STARTUP_MARKER" ] || return 0
+	rps_quiet
+	smp_mt76 "" 1 "$1" || return 0
+	command logger -t advanced_setup "smp_affinity: $1 rps_cpus $(cat "/sys/class/net/$1/queues/rx-0/rps_cpus" 2>/dev/null)"
 }
 
 mtk_offloading()

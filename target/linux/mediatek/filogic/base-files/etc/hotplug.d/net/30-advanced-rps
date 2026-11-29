@@ -1,0 +1,22 @@
+#!/bin/sh
+
+# advanced_setup sets RPS when its deferred setup runs. A device created
+# afterwards, as a VPN tunnel at each start or the Wi-Fi interfaces at a wifi
+# reload, starts with RPS off: give it what advanced_setup gives its kind.
+
+[ "$ACTION" = add ] || exit 0
+[ -f /tmp/smp_affinity_started ] || exit 0
+
+# the names advanced_setup steers, and VPN tunnels whatever their name:
+# WireGuard, OpenVPN DCO, tun devices
+case "$DEVICENAME" in
+	eth*|lan*|wan*|wlan*|phy*) ;;
+	*)
+		case "$DEVTYPE" in
+			wireguard|ovpn) ;;
+			*) [ -e "/sys/class/net/$DEVICENAME/tun_flags" ] || exit 0 ;;
+		esac
+		;;
+esac
+
+/etc/init.d/advanced_setup rps_dev "$DEVICENAME"
