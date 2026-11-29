@@ -1,0 +1,917 @@
+Subject: [PATCH] net/sched: sch_cake: cake_mq: share the rate by demand and host
+
+cake_mq gave each active sub-cake an equal part of the rate. A sub-cake
+with a 5 Mbit/s stream held another with a bulk flow at half the rate,
+and a host's flows spread over several sub-cakes got a part in each,
+next to a host whose flows were all in one.
+
+Share it as one CAKE would:
+
+- Once every sync_time, the sub-cake that dequeues works out every
+  sub-cake's share (cake_mq_sync()). One whose shaper held no packet
+  back in the last 4 ms, or that used less than 3/4 of its share, keeps
+  what it uses, averaged over 4 ms; the others share out the rest by
+  their bids, and none gets less than its bid's part of the whole rate.
+- A sub-cake bids its bulk flows' weights: each is a host's share split
+  between that host's bulk flows in all the sub-cakes. cake_mq keeps, for
+  each tin, a table of bulk flows per host tag, that every sub-cake
+  updates with its own counts, and the flows' quanta come from it too.
+- A sub-cake that stays out of packets for four full-size packets at its
+  share (2 to 100 ms) lets its flows go, as the next dequeues of one CAKE
+  with other traffic would find them empty; the watchdog wakes it for
+  that. A flow held to a small share empties its queue between packets,
+  and keeps its place meanwhile.
+- A new share rescales what the shaper already waits for.
+- A cake_mq destroyed before its sub-cakes (replaced by another
+  multi-queue qdisc) gives each a copy of the config without the tables.
+
+On an MT6000 with a 68/18.5 Mbit/s shaper, eth1 with 16 tx queues and
+its ifb with 2, one host with one flow against another with four, spread
+over the sub-cakes, got 10.0 against 8.5 Mbit/s up and 34.8 against
+29.0 Mbit/s down, where the equal split gave 5.2 against 14.3 and 22.6
+against 42.5.
+
+The tins of a sub-cake bid together: across sub-cakes, a Bulk tin flow
+weighs as much as a Best Effort one.
+---
+ net/sched/sch_cake.c | 633 ++++++++++++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 534 insertions(+), 99 deletions(-)
+
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -83,6 +83,14 @@
+ #define CAKE_FLOW_MASK 63
+ #define CAKE_FLOW_NAT_FLAG 64
+ static u64 g_sync_time_ns = 200*NSEC_PER_USEC;
++
++/* cake_mq: a host's only bulk flow bids CAKE_MQ_UNIT for the rate, a
++ * sub-cake's use of it is averaged over CAKE_MQ_TAU, and a sub-cake counts as
++ * active until CAKE_MQ_IDLE after its last packet
++ */
++#define CAKE_MQ_UNIT	65535
++#define CAKE_MQ_TAU	(4 * NSEC_PER_MSEC)
++#define CAKE_MQ_IDLE	(10 * NSEC_PER_MSEC)
+ static unsigned int cake_mq_queue_count(const struct net_device *dev)
+ {
+ 	unsigned int ntx = READ_ONCE(dev->real_num_tx_queues);
+@@ -144,6 +152,7 @@ struct cake_flow {
+ 	u16		  srchost; /* index into cake_host table */
+ 	u16		  dsthost;
+ 	u8		  set;
++	u16		  mq_weight; /* cake_mq: its part of the sub-cake's bid */
+ }; /* please try to keep this structure <= 64 bytes */
+ 
+ struct cake_host {
+@@ -163,6 +172,11 @@ struct cake_tin_data {
+ 	u32	tags[CAKE_QUEUES]; /* for set association */
+ 	u16	overflow_idx[CAKE_QUEUES];
+ 	struct cake_host hosts[CAKE_QUEUES]; /* for triple isolation */
++	/* cake_mq: each host's bulk flows in all the sub-cakes, by host tag;
++	 * NULL for plain cake
++	 */
++	atomic_t *mq_srcload;
++	atomic_t *mq_dstload;
+ 	u16	flow_quantum;
+ 
+ 	struct cobalt_params cparams;
+@@ -207,6 +221,23 @@ struct cake_tin_data {
+ 	u32	way_collisions;
+ }; /* number of tins is small, so size of this struct doesn't matter much */
+ 
++/* struct cake_mq_txq - cake_mq's view of a sub-cake, kept by the sync
++ * @bytes:	the sub-cake's mq_bytes at the last sync
++ * @usage:	bytes/s it sent lately, averaged over CAKE_MQ_TAU
++ * @share:	the rate it is to shape at, in bytes/s, 0 until worked out
++ * @bid:	its bulk flows' weights, CAKE_MQ_UNIT with none
++ * @active:	it had packets lately
++ * @saturated:	it wanted more than its share lately
++ */
++struct cake_mq_txq {
++	u64	bytes;
++	u64	usage;
++	u64	share;
++	u64	bid;
++	bool	active;
++	bool	saturated;
++};
++
+ struct cake_sched_config {
+ 	u64		rate_bps;
+ 	u64		interval;
+@@ -225,6 +256,12 @@ struct cake_sched_config {
+ 	spinlock_t	sync_lock;
+ 	u64		shared_last_checked;
+ 	u32		shared_active_queues;
++	/* cake_mq: two tables of CAKE_QUEUES host counts for each tin, and
++	 * one entry for each tx queue
++	 */
++	atomic_t	*mq_hosts;
++	struct cake_mq_txq *mq_txqs;
++	u32		mq_ntxqs;
+ 	u8		is_shared;
+ };
+ 
+@@ -277,6 +314,17 @@ struct cake_sched_data {
+ 	u64		last_checked_active;
+ 	u64		last_active;
+ 	u32		active_queues;
++
++	/* cake_mq: what the sub-cake publishes for the sync, and the share it
++	 * shapes at
++	 */
++	u64		mq_bytes;	/* charged to the shaper, all told */
++	u64		mq_held;	/* when its shaper last held a packet back */
++	u64		mq_drained;	/* when it last ran out of packets */
++	u64		mq_rate;	/* the rate its tins are set for */
++	u32		mq_weight;	/* its bulk flows' weights */
++	u16		mq_idx;		/* its tx queue */
++	bool		mq_drain_pending; /* its flows wait to see it stay empty */
+ };
+ 
+ enum {
+@@ -655,56 +703,121 @@ static bool cake_ddst(int flow_mode)
+ 	return (flow_mode & CAKE_FLOW_DUAL_DST) == CAKE_FLOW_DUAL_DST;
+ }
+ 
++/* cake_mq's sub-cakes count their own hosts' bulk flows, as plain CAKE does,
++ * but a host's flows can be spread over several of them, and its share has
++ * to come from all of them. Each local count is mirrored, change for change,
++ * in the cake_mq's table for the tin, at the bucket of the host's tag, which
++ * so holds the host's bulk flows in every sub-cake. Hosts whose tags meet in
++ * a bucket are counted together. Atomic: the sub-cakes don't share a lock.
++ */
++static atomic_t *cake_mq_host(atomic_t *load, u32 tag)
++{
++	return &load[tag % CAKE_QUEUES];
++}
++
++/* a host slot taken over by another host's tag with bulk flows still counted:
++ * they move to the new tag's bucket, as they do locally
++ */
++static void cake_mq_host_retag(atomic_t *load, u32 old_tag, u32 new_tag,
++			       u16 count)
++{
++	if (!load || !count || old_tag == new_tag)
++		return;
++	atomic_sub(count, cake_mq_host(load, old_tag));
++	atomic_add(count, cake_mq_host(load, new_tag));
++}
++
++/* a host's bulk flows: in this CAKE, or with cake_mq in all its sub-cakes */
++static u16 cake_host_count(atomic_t *load, u32 tag, u16 local)
++{
++	if (!load)
++		return local;
++	return clamp(atomic_read(cake_mq_host(load, tag)), 1, CAKE_QUEUES);
++}
++
+ static void cake_dec_srchost_bulk_flow_count(struct cake_tin_data *q,
+ 					     struct cake_flow *flow,
+ 					     int flow_mode)
+ {
+-	if (likely(cake_dsrc(flow_mode) &&
+-		   q->hosts[flow->srchost].srchost_bulk_flow_count))
+-		q->hosts[flow->srchost].srchost_bulk_flow_count--;
++	struct cake_host *h = &q->hosts[flow->srchost];
++
++	if (likely(cake_dsrc(flow_mode) && h->srchost_bulk_flow_count)) {
++		h->srchost_bulk_flow_count--;
++		if (q->mq_srcload)
++			atomic_dec(cake_mq_host(q->mq_srcload, h->srchost_tag));
++	}
+ }
+ 
+ static void cake_inc_srchost_bulk_flow_count(struct cake_tin_data *q,
+ 					     struct cake_flow *flow,
+ 					     int flow_mode)
+ {
++	struct cake_host *h = &q->hosts[flow->srchost];
++
+ 	if (likely(cake_dsrc(flow_mode) &&
+-		   q->hosts[flow->srchost].srchost_bulk_flow_count < CAKE_QUEUES))
+-		q->hosts[flow->srchost].srchost_bulk_flow_count++;
++		   h->srchost_bulk_flow_count < CAKE_QUEUES)) {
++		h->srchost_bulk_flow_count++;
++		if (q->mq_srcload)
++			atomic_inc(cake_mq_host(q->mq_srcload, h->srchost_tag));
++	}
+ }
+ 
+ static void cake_dec_dsthost_bulk_flow_count(struct cake_tin_data *q,
+ 					     struct cake_flow *flow,
+ 					     int flow_mode)
+ {
+-	if (likely(cake_ddst(flow_mode) &&
+-		   q->hosts[flow->dsthost].dsthost_bulk_flow_count))
+-		q->hosts[flow->dsthost].dsthost_bulk_flow_count--;
++	struct cake_host *h = &q->hosts[flow->dsthost];
++
++	if (likely(cake_ddst(flow_mode) && h->dsthost_bulk_flow_count)) {
++		h->dsthost_bulk_flow_count--;
++		if (q->mq_dstload)
++			atomic_dec(cake_mq_host(q->mq_dstload, h->dsthost_tag));
++	}
+ }
+ 
+ static void cake_inc_dsthost_bulk_flow_count(struct cake_tin_data *q,
+ 					     struct cake_flow *flow,
+ 					     int flow_mode)
+ {
++	struct cake_host *h = &q->hosts[flow->dsthost];
++
+ 	if (likely(cake_ddst(flow_mode) &&
+-		   q->hosts[flow->dsthost].dsthost_bulk_flow_count < CAKE_QUEUES))
+-		q->hosts[flow->dsthost].dsthost_bulk_flow_count++;
++		   h->dsthost_bulk_flow_count < CAKE_QUEUES)) {
++		h->dsthost_bulk_flow_count++;
++		if (q->mq_dstload)
++			atomic_inc(cake_mq_host(q->mq_dstload, h->dsthost_tag));
++	}
+ }
+ 
+-static u16 cake_get_flow_quantum(struct cake_tin_data *q,
+-				 struct cake_flow *flow,
+-				 int flow_mode)
++/* the bulk flows a flow's quantum is shared out between: its source host's,
++ * its destination host's, or the larger, by flow mode
++ */
++static u16 cake_host_load(struct cake_tin_data *q, struct cake_flow *flow,
++			  int flow_mode)
+ {
+ 	u16 host_load = 1;
+ 
+-	if (cake_dsrc(flow_mode))
++	if (cake_dsrc(flow_mode)) {
++		struct cake_host *h = &q->hosts[flow->srchost];
++
+ 		host_load = max(host_load,
+-				q->hosts[flow->srchost].srchost_bulk_flow_count);
++				cake_host_count(q->mq_srcload, h->srchost_tag,
++						h->srchost_bulk_flow_count));
++	}
++
++	if (cake_ddst(flow_mode)) {
++		struct cake_host *h = &q->hosts[flow->dsthost];
+ 
+-	if (cake_ddst(flow_mode))
+ 		host_load = max(host_load,
+-				q->hosts[flow->dsthost].dsthost_bulk_flow_count);
++				cake_host_count(q->mq_dstload, h->dsthost_tag,
++						h->dsthost_bulk_flow_count));
++	}
++
++	return host_load;
++}
+ 
++static u16 cake_flow_quantum(struct cake_tin_data *q, u16 host_load)
++{
+ 	/* The get_random_u16() is a way to apply dithering to avoid
+ 	 * accumulating roundoff errors
+ 	 */
+@@ -712,6 +825,25 @@ static u16 cake_get_flow_quantum(struct
+ 		get_random_u16()) >> 16;
+ }
+ 
++static u16 cake_get_flow_quantum(struct cake_tin_data *q,
++				 struct cake_flow *flow,
++				 int flow_mode)
++{
++	return cake_flow_quantum(q, cake_host_load(q, flow, flow_mode));
++}
++
++/* cake_mq: @flow's part of its sub-cake's bid, its host's share split between
++ * the host's bulk flows in all the sub-cakes; 0 when it isn't bulk
++ */
++static void cake_mq_set_weight(struct cake_sched_data *q, struct cake_flow *flow,
++			       u16 weight)
++{
++	if (flow->mq_weight == weight)
++		return;
++	WRITE_ONCE(q->mq_weight, q->mq_weight - flow->mq_weight + weight);
++	flow->mq_weight = weight;
++}
++
+ static u32 cake_hash(struct cake_tin_data *q, const struct sk_buff *skb,
+ 		     int flow_mode, u16 flow_override, u16 host_override)
+ {
+@@ -881,6 +1013,10 @@ found:
+ 				if (!q->hosts[outer_hash + k].srchost_bulk_flow_count)
+ 					break;
+ 			}
++			cake_mq_host_retag(q->mq_srcload,
++					   q->hosts[outer_hash + k].srchost_tag,
++					   srchost_hash,
++					   q->hosts[outer_hash + k].srchost_bulk_flow_count);
+ 			q->hosts[outer_hash + k].srchost_tag = srchost_hash;
+ found_src:
+ 			srchost_idx = outer_hash + k;
+@@ -905,6 +1041,10 @@ found_src:
+ 				if (!q->hosts[outer_hash + k].dsthost_bulk_flow_count)
+ 					break;
+ 			}
++			cake_mq_host_retag(q->mq_dstload,
++					   q->hosts[outer_hash + k].dsthost_tag,
++					   dsthost_hash,
++					   q->hosts[outer_hash + k].dsthost_bulk_flow_count);
+ 			q->hosts[outer_hash + k].dsthost_tag = dsthost_hash;
+ found_dst:
+ 			dsthost_idx = outer_hash + k;
+@@ -1567,6 +1707,8 @@ static int cake_advance_shaper(struct ca
+ 
+ 		q->time_next_packet = ktime_add_ns(q->time_next_packet,
+ 						   global_dur);
++		if (q->config->is_shared)
++			WRITE_ONCE(q->mq_bytes, q->mq_bytes + len);
+ 		if (!drop)
+ 			q->failsafe_next_packet = \
+ 				ktime_add_ns(q->failsafe_next_packet,
+@@ -1766,6 +1908,8 @@ hash:
+ }
+ 
+ static void cake_reconfigure(struct Qdisc *sch);
++static u64 cake_mq_idle_time(const struct cake_sched_data *q);
++static void cake_mq_retire(struct cake_sched_data *q, ktime_t now);
+ 
+ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+ 			struct sk_buff **to_free)
+@@ -1779,6 +1923,15 @@ static s32 cake_enqueue(struct sk_buff *
+ 	struct cake_flow *flow;
+ 	bool same_flow = false;
+ 
++	/* cake_mq: a packet into a sub-cake that ran out. Its flows go if it
++	 * stayed empty long enough, as the watchdog would have let them go.
++	 */
++	if (q->config->is_shared && q->mq_drain_pending && !sch->q.qlen) {
++		if (ktime_to_ns(now) - q->mq_drained >= cake_mq_idle_time(q))
++			cake_mq_retire(q, now);
++		q->mq_drain_pending = false;
++	}
++
+ 	/* choose flow to insert into */
+ 	idx = cake_classify(sch, &b, skb, q->config->flow_mode, &ret);
+ 	if (idx == 0) {
+@@ -1951,6 +2104,10 @@ static s32 cake_enqueue(struct sk_buff *
+ 
+ 		cake_inc_srchost_bulk_flow_count(b, flow, q->config->flow_mode);
+ 		cake_inc_dsthost_bulk_flow_count(b, flow, q->config->flow_mode);
++		if (q->config->is_shared)
++			cake_mq_set_weight(q, flow,
++					   quantum_div[cake_host_load(b, flow,
++								      q->config->flow_mode)]);
+ 	}
+ 
+ 	if (q->buffer_used > q->buffer_max_used)
+@@ -2017,6 +2174,242 @@ static void cake_clear_tin(struct Qdisc
+ 			kfree_skb_reason(skb, SKB_DROP_REASON_QUEUE_PURGE);
+ }
+ 
++/* @flow, found with no packets, leaves the rotations: to the decaying flows
++ * while its AQM state is still active, or out of the flowchain
++ */
++static void cake_flow_emptied(struct cake_sched_data *q,
++			      struct cake_tin_data *b,
++			      struct cake_flow *flow, ktime_t now)
++{
++	cake_mq_set_weight(q, flow, 0);
++
++	if (cobalt_queue_empty(&flow->cvars, &b->cparams, now))
++		b->unresponsive_flow_count--;
++
++	if (flow->cvars.p_drop || flow->cvars.count ||
++	    ktime_before(now, flow->cvars.drop_next)) {
++		/* keep in the flowchain until the state has
++		 * decayed to rest
++		 */
++		list_move_tail(&flow->flowchain,
++			       &b->decaying_flows);
++		if (flow->set == CAKE_SET_BULK) {
++			b->bulk_flow_count--;
++
++			cake_dec_srchost_bulk_flow_count(b, flow, q->config->flow_mode);
++			cake_dec_dsthost_bulk_flow_count(b, flow, q->config->flow_mode);
++
++			b->decaying_flow_count++;
++		} else if (flow->set == CAKE_SET_SPARSE ||
++			   flow->set == CAKE_SET_SPARSE_WAIT) {
++			b->sparse_flow_count--;
++			b->decaying_flow_count++;
++		}
++		flow->set = CAKE_SET_DECAYING;
++	} else {
++		/* remove empty queue from the flowchain */
++		list_del_init(&flow->flowchain);
++		if (flow->set == CAKE_SET_SPARSE ||
++		    flow->set == CAKE_SET_SPARSE_WAIT)
++			b->sparse_flow_count--;
++		else if (flow->set == CAKE_SET_BULK) {
++			b->bulk_flow_count--;
++
++			cake_dec_srchost_bulk_flow_count(b, flow, q->config->flow_mode);
++			cake_dec_dsthost_bulk_flow_count(b, flow, q->config->flow_mode);
++		} else
++			b->decaying_flow_count--;
++
++		flow->set = CAKE_SET_NONE;
++	}
++}
++
++/* cake_mq: how long a sub-cake out of packets waits before its flows leave
++ * the rotations: four full-size packets at its share, from 2 to 100 ms. A
++ * flow held to a small share empties its queue between packets, and still
++ * uses all of it.
++ */
++static u64 cake_mq_idle_time(const struct cake_sched_data *q)
++{
++	u64 t = 100 * NSEC_PER_MSEC;
++
++	if (q->mq_rate)
++		t = div64_u64(4ULL * 1514 * NSEC_PER_SEC, q->mq_rate);
++	return clamp_t(u64, t, 2 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
++}
++
++/* cake_mq: a sub-cake that stayed out of packets. With other traffic
++ * queued, the next dequeues of one CAKE would find each of its flows empty
++ * and let them go: they go now. Otherwise an idle sub-cake would keep its
++ * flows in the rotations, and count them against their hosts in the busy
++ * sub-cakes. Every tin, as one no longer in use may still hold flows.
++ */
++static void cake_mq_retire(struct cake_sched_data *q, ktime_t now)
++{
++	struct cake_flow *flow, *tmp;
++	u16 tin;
++
++	q->mq_drain_pending = false;
++	for (tin = 0; tin < CAKE_MAX_TINS; tin++) {
++		struct cake_tin_data *b = &q->tins[tin];
++
++		list_for_each_entry_safe(flow, tmp, &b->new_flows, flowchain)
++			cake_flow_emptied(q, b, flow, now);
++		list_for_each_entry_safe(flow, tmp, &b->old_flows, flowchain)
++			cake_flow_emptied(q, b, flow, now);
++	}
++}
++
++/* @bytes sent over the last @dt ns, as bytes/s, into @avg: a moving average
++ * over CAKE_MQ_TAU, which a gap that long starts afresh
++ */
++static u64 cake_mq_ewma(u64 avg, u64 bytes, u64 dt)
++{
++	u64 rate;
++
++	if (!dt)
++		return avg;
++	rate = mul_u64_u64_div_u64(bytes, NSEC_PER_SEC, dt);
++	if (dt >= CAKE_MQ_TAU)
++		return rate;
++	if (rate >= avg)
++		return avg + mul_u64_u64_div_u64(rate - avg, dt, CAKE_MQ_TAU);
++	return avg - mul_u64_u64_div_u64(avg - rate, dt, CAKE_MQ_TAU);
++}
++
++static struct sk_buff *cake_dequeue(struct Qdisc *sch);
++
++/* cake_mq: each sub-cake's share of the rate, from what they published.
++ *
++ * A sub-cake whose shaper held no packet back lately, or that used less
++ * than 3/4 of its share, sent about all it had: it keeps what it uses, and
++ * the others share out the rest. The
++ * saturated ones split that by their bids, their bulk flows' weights (each a
++ * host's share split between its bulk flows in all the sub-cakes), so the
++ * flows get what one CAKE would give them. None gets less than its bid's
++ * part of the whole rate, as if every sub-cake wanted more, which holds a
++ * share up while the averages catch up. One that isn't active gets what it
++ * would if it came in wanting more.
++ *
++ * Run by one sub-cake at a time, under sync_lock; what the others publish
++ * is read lockless.
++ */
++static void cake_mq_sync(struct Qdisc *sch, struct cake_sched_config *cfg,
++			 u64 now)
++{
++	struct net_device *dev = qdisc_dev(sch);
++	u64 last = cfg->shared_last_checked;
++	u64 rate = READ_ONCE(cfg->rate_bps);
++	u64 unsat = 0, sat_bids = 0, all_bids = 0;
++	unsigned int ntx, n;
++	u32 active = 0;
++
++	n = min_t(unsigned int, cake_mq_queue_count(dev), cfg->mq_ntxqs);
++	for (ntx = 0; ntx < n; ntx++) {
++		struct cake_mq_txq *t = &cfg->mq_txqs[ntx];
++		struct cake_sched_data *o;
++		struct Qdisc *other;
++		u64 bytes;
++
++		t->active = false;
++		t->saturated = false;
++
++		other = rcu_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
++		if (!other || other->ops->dequeue != cake_dequeue)
++			continue;
++		o = qdisc_priv(other);
++		if (o->config != cfg)
++			continue;
++
++		bytes = READ_ONCE(o->mq_bytes);
++		t->usage = cake_mq_ewma(t->usage,
++					bytes > t->bytes ? bytes - t->bytes : 0,
++					now - last);
++		t->bytes = bytes;
++
++		if (!READ_ONCE(other->q.qlen) &&
++		    (s64)(now - READ_ONCE(o->last_active)) >= CAKE_MQ_IDLE)
++			continue;
++
++		t->active = true;
++		t->saturated = (s64)(now - READ_ONCE(o->mq_held)) < CAKE_MQ_TAU &&
++			       t->usage >= READ_ONCE(o->mq_rate) -
++					   (READ_ONCE(o->mq_rate) >> 2);
++		t->bid = READ_ONCE(o->mq_weight) ?: CAKE_MQ_UNIT;
++		active++;
++		all_bids += t->bid;
++		if (t->saturated)
++			sat_bids += t->bid;
++		else
++			unsat += t->usage;
++	}
++
++	for (ntx = 0; ntx < n; ntx++) {
++		struct cake_mq_txq *t = &cfg->mq_txqs[ntx];
++		u64 share;
++
++		if (!t->active) {
++			share = mul_u64_u64_div_u64(rate, CAKE_MQ_UNIT,
++						    CAKE_MQ_UNIT + sat_bids);
++		} else if (active == 1) {
++			share = rate;
++		} else {
++			u64 others = unsat - (t->saturated ? 0 : t->usage);
++			u64 bids = sat_bids - (t->saturated ? t->bid : 0);
++
++			share = rate > others ?
++				mul_u64_u64_div_u64(rate - others, t->bid,
++						    t->bid + bids) : 0;
++			share = max(share, mul_u64_u64_div_u64(rate, t->bid,
++							       all_bids));
++		}
++		share = clamp(share, max(rate >> 10, 1ULL), rate);
++
++		/* The averages wobble from one sync to the next, and a new
++		 * share costs the sub-cake its tins' rates worked out again:
++		 * it goes down by 1/256 or more, up by 1/64 or more, or to the
++		 * whole rate.
++		 */
++		if (!t->share || share == rate ||
++		    share + (t->share >> 8) < t->share ||
++		    share > t->share + (t->share >> 6))
++			WRITE_ONCE(t->share, share);
++	}
++
++	WRITE_ONCE(cfg->shared_active_queues, max(active, 1U));
++	WRITE_ONCE(cfg->shared_last_checked, now);
++}
++
++/* A new share also applies to what the shaper already waits for: a packet
++ * sent at a small share may have pushed the next send far ahead. A second
++ * at most.
++ */
++static ktime_t cake_mq_rescale_wait(ktime_t next, ktime_t now, u64 old,
++				    u64 share)
++{
++	s64 left = ktime_to_ns(ktime_sub(next, now));
++
++	if (left <= 0 || !old || !share || old == share)
++		return next;
++	return ktime_add_ns(now, min_t(u64, mul_u64_u64_div_u64(left, old, share),
++				       NSEC_PER_SEC));
++}
++
++static void cake_mq_rescale_waits(struct cake_sched_data *q, ktime_t now,
++				  u64 old, u64 share)
++{
++	u16 tin;
++
++	q->time_next_packet = cake_mq_rescale_wait(q->time_next_packet, now,
++						   old, share);
++	q->failsafe_next_packet = cake_mq_rescale_wait(q->failsafe_next_packet,
++						       now, old, share);
++	for (tin = 0; tin < q->tin_cnt; tin++)
++		q->tins[tin].time_next_packet =
++			cake_mq_rescale_wait(q->tins[tin].time_next_packet,
++					     now, old, share);
++}
++
+ static struct sk_buff *cake_dequeue(struct Qdisc *sch)
+ {
+ 	struct cake_sched_data *q = qdisc_priv(sch);
+@@ -2031,59 +2424,39 @@ static struct sk_buff *cake_dequeue(stru
+ 	u64 delay;
+ 	u32 len;
+ 
+-	if (!sch->q.qlen)
++	if (!sch->q.qlen) {
++		/* cake_mq: woken by the watchdog it set when it ran out */
++		if (cfg->is_shared && q->mq_drain_pending) {
++			now = ktime_get();
++			if (ktime_to_ns(now) - q->mq_drained >= cake_mq_idle_time(q))
++				cake_mq_retire(q, now);
++		}
+ 		return NULL;
++	}
+ 
+ 	now = ktime_get();
+ 
+-	if (cfg->is_shared && q->rate_ns) {
++	if (cfg->is_shared && q->rate_ns && cfg->mq_txqs) {
+ 		u64 last_checked = READ_ONCE(cfg->shared_last_checked);
+-		u32 active_queues = READ_ONCE(cfg->shared_active_queues);
++		u64 share = 0;
+ 
+ 		if (now - last_checked >= g_sync_time_ns &&
+ 		    spin_trylock(&cfg->sync_lock)) {
+-			struct net_device *dev = qdisc_dev(sch);
+-			struct cake_sched_data *other_priv;
+-			struct Qdisc *other_sch;
+-			unsigned int ntx;
+-			u32 num_active_qs = 1;
+-			u64 other_qlen, other_last_active;
+-
+-			last_checked = cfg->shared_last_checked;
+-			active_queues = cfg->shared_active_queues;
+-
+-			if (now - last_checked >= g_sync_time_ns) {
+-				for (ntx = 0; ntx < cake_mq_queue_count(dev); ntx++) {
+-					other_sch = rcu_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
+-					other_priv = qdisc_priv(other_sch);
+-
+-					if (other_priv == q)
+-						continue;
+-
+-					other_qlen = READ_ONCE(other_sch->q.qlen);
+-					other_last_active = READ_ONCE(other_priv->last_active);
+-
+-					if (other_qlen || other_last_active > last_checked)
+-						num_active_qs++;
+-				}
+-
+-				WRITE_ONCE(cfg->shared_last_checked, now);
+-				WRITE_ONCE(cfg->shared_active_queues, num_active_qs);
+-				active_queues = num_active_qs;
+-			}
+-
++			if (now - cfg->shared_last_checked >= g_sync_time_ns)
++				cake_mq_sync(sch, cfg, ktime_to_ns(now));
+ 			spin_unlock(&cfg->sync_lock);
+ 		}
+ 
+-		if (q->active_queues != active_queues) {
+-			u64 new_rate = cfg->rate_bps;
+-
+-			if (active_queues > 1)
+-				new_rate = div64_u64(cfg->rate_bps, active_queues);
+-
+-			cake_configure_rates(sch, new_rate, true);
+-			q->active_queues = active_queues;
++		if (q->mq_idx < cfg->mq_ntxqs)
++			share = READ_ONCE(cfg->mq_txqs[q->mq_idx].share);
++		if (!share)
++			share = READ_ONCE(cfg->rate_bps);
++		if (share != q->mq_rate) {
++			cake_mq_rescale_waits(q, now, q->mq_rate, share);
++			cake_configure_rates(sch, share, true);
++			q->mq_rate = share;
+ 		}
++		q->active_queues = READ_ONCE(cfg->shared_active_queues);
+ 	}
+ 
+ begin:
+@@ -2093,6 +2466,8 @@ begin:
+ 		u64 next = min(ktime_to_ns(q->time_next_packet),
+ 			       ktime_to_ns(q->failsafe_next_packet));
+ 
++		if (cfg->is_shared)
++			WRITE_ONCE(q->mq_held, ktime_to_ns(now));
+ 		sch->qstats.overlimits++;
+ 		qdisc_watchdog_schedule_ns(&q->watchdog, next);
+ 		return NULL;
+@@ -2203,7 +2578,15 @@ retry:
+ 			}
+ 		}
+ 
+-		flow->deficit += cake_get_flow_quantum(b, flow, q->config->flow_mode);
++		{
++			u16 load = cake_host_load(b, flow, q->config->flow_mode);
++
++			flow->deficit += cake_flow_quantum(b, load);
++			if (cfg->is_shared)
++				cake_mq_set_weight(q, flow,
++						   flow->set == CAKE_SET_BULK ?
++						   quantum_div[load] : 0);
++		}
+ 		list_move_tail(&flow->flowchain, &b->old_flows);
+ 
+ 		goto retry;
+@@ -2214,45 +2597,7 @@ retry:
+ 		skb = cake_dequeue_one(sch);
+ 		if (!skb) {
+ 			/* this queue was actually empty */
+-			if (cobalt_queue_empty(&flow->cvars, &b->cparams, now))
+-				b->unresponsive_flow_count--;
+-
+-			if (flow->cvars.p_drop || flow->cvars.count ||
+-			    ktime_before(now, flow->cvars.drop_next)) {
+-				/* keep in the flowchain until the state has
+-				 * decayed to rest
+-				 */
+-				list_move_tail(&flow->flowchain,
+-					       &b->decaying_flows);
+-				if (flow->set == CAKE_SET_BULK) {
+-					b->bulk_flow_count--;
+-
+-					cake_dec_srchost_bulk_flow_count(b, flow, q->config->flow_mode);
+-					cake_dec_dsthost_bulk_flow_count(b, flow, q->config->flow_mode);
+-
+-					b->decaying_flow_count++;
+-				} else if (flow->set == CAKE_SET_SPARSE ||
+-					   flow->set == CAKE_SET_SPARSE_WAIT) {
+-					b->sparse_flow_count--;
+-					b->decaying_flow_count++;
+-				}
+-				flow->set = CAKE_SET_DECAYING;
+-			} else {
+-				/* remove empty queue from the flowchain */
+-				list_del_init(&flow->flowchain);
+-				if (flow->set == CAKE_SET_SPARSE ||
+-				    flow->set == CAKE_SET_SPARSE_WAIT)
+-					b->sparse_flow_count--;
+-				else if (flow->set == CAKE_SET_BULK) {
+-					b->bulk_flow_count--;
+-
+-					cake_dec_srchost_bulk_flow_count(b, flow, q->config->flow_mode);
+-					cake_dec_dsthost_bulk_flow_count(b, flow, q->config->flow_mode);
+-				} else
+-					b->decaying_flow_count--;
+-
+-				flow->set = CAKE_SET_NONE;
+-			}
++			cake_flow_emptied(q, b, flow, now);
+ 			goto begin;
+ 		}
+ 
+@@ -2302,6 +2647,8 @@ retry:
+ 		u64 next = min(ktime_to_ns(q->time_next_packet),
+ 			       ktime_to_ns(q->failsafe_next_packet));
+ 
++		if (cfg->is_shared)
++			WRITE_ONCE(q->mq_held, ktime_to_ns(now));
+ 		qdisc_watchdog_schedule_ns(&q->watchdog, next);
+ 	} else if (!sch->q.qlen) {
+ 		int i;
+@@ -2317,6 +2664,15 @@ retry:
+ 				break;
+ 			}
+ 		}
++
++		/* cake_mq: look again once it has stayed empty */
++		if (cfg->is_shared) {
++			WRITE_ONCE(q->mq_drained, ktime_to_ns(now));
++			q->mq_drain_pending = true;
++			qdisc_watchdog_schedule_ns(&q->watchdog,
++						   ktime_to_ns(now) +
++						   cake_mq_idle_time(q));
++		}
+ 	}
+ 
+ 	if (q->overflow_timeout)
+@@ -2335,6 +2691,10 @@ static void cake_reset(struct Qdisc *sch
+ 
+ 	for (c = 0; c < CAKE_MAX_TINS; c++)
+ 		cake_clear_tin(sch, c);
++
++	/* its flows leave the host counts the other sub-cakes go by */
++	if (q->config->is_shared)
++		cake_mq_retire(q, ktime_get());
+ }
+ 
+ static const struct nla_policy cake_policy[TCA_CAKE_MAX + 1] = {
+@@ -2656,6 +3016,7 @@ static void cake_reconfigure(struct Qdis
+ 	struct cake_sched_config *q = qd->config;
+ 
+ 	cake_configure_rates(sch, qd->config->rate_bps, false);
++	qd->mq_rate = qd->config->rate_bps;
+ 
+ 	if (q->buffer_config_limit) {
+ 		qd->buffer_limit = q->buffer_config_limit;
+@@ -2928,13 +3289,30 @@ static int cake_init(struct Qdisc *sch,
+ 	return 0;
+ }
+ 
++/* cake_mq's host tables for each tin's sources and destinations, or NULL */
++static void cake_mq_set_host_tables(struct cake_sched_data *qd, atomic_t *hosts)
++{
++	int i;
++
++	if (!qd->tins)
++		return;
++	for (i = 0; i < CAKE_MAX_TINS; i++) {
++		qd->tins[i].mq_srcload = hosts ? hosts + (2 * i) * CAKE_QUEUES : NULL;
++		qd->tins[i].mq_dstload = hosts ? hosts + (2 * i + 1) * CAKE_QUEUES : NULL;
++	}
++}
++
+ static void cake_config_replace(struct Qdisc *sch, struct cake_sched_config *cfg)
+ {
+ 	struct cake_sched_data *qd = qdisc_priv(sch);
+ 
+ 	qd->config = cfg;
+-	if (cfg->is_shared)
++	if (cfg->is_shared) {
+ 		qd->active_queues = READ_ONCE(cfg->shared_active_queues);
++		qd->mq_idx = sch->dev_queue -
++			     netdev_get_tx_queue(qdisc_dev(sch), 0);
++	}
++	cake_mq_set_host_tables(qd, cfg->mq_hosts);
+ 	cake_reconfigure(sch);
+ }
+ 
+@@ -3289,9 +3667,48 @@ struct cake_mq_sched {
+ 	struct cake_sched_config cake_config;
+ };
+ 
++/* Replacing a cake_mq by another multi-queue qdisc destroys it before its
++ * sub-cakes, which stay on the tx queues until the new one's attach puts
++ * them. Each gets a copy of the config, as a plain CAKE with no host
++ * tables, so that nothing reaches the shared config or tables once freed.
++ */
++static void cake_mq_orphan_children(struct Qdisc *sch)
++{
++	struct cake_mq_sched *priv = qdisc_priv(sch);
++	struct net_device *dev = qdisc_dev(sch);
++	unsigned int ntx;
++
++	for (ntx = 0; ntx < dev->num_tx_queues; ntx++) {
++		struct Qdisc *chld = rtnl_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
++		struct cake_sched_data *qd;
++
++		if (!chld || chld->ops != &cake_qdisc_ops)
++			continue;
++		qd = qdisc_priv(chld);
++		if (qd->config != &priv->cake_config)
++			continue;
++
++		sch_tree_lock(chld);
++		qd->initial_config = priv->cake_config;
++		spin_lock_init(&qd->initial_config.sync_lock);
++		qd->initial_config.is_shared = false;
++		qd->initial_config.mq_hosts = NULL;
++		qd->initial_config.mq_txqs = NULL;
++		qd->initial_config.mq_ntxqs = 0;
++		qd->config = &qd->initial_config;
++		cake_mq_set_host_tables(qd, NULL);
++		sch_tree_unlock(chld);
++	}
++}
++
+ static void cake_mq_destroy(struct Qdisc *sch)
+ {
++	struct cake_mq_sched *priv = qdisc_priv(sch);
++
+ 	mq_destroy_common(sch);
++	cake_mq_orphan_children(sch);
++	kvfree(priv->cake_config.mq_hosts);
++	kvfree(priv->cake_config.mq_txqs);
+ }
+ 
+ static int cake_mq_init(struct Qdisc *sch, struct nlattr *opt,
+@@ -3309,6 +3726,16 @@ static int cake_mq_init(struct Qdisc *sc
+ 			return ret;
+ 	}
+ 
++	/* freed by cake_mq_destroy(), which also runs if init fails */
++	priv->cake_config.mq_hosts = kvcalloc(2 * CAKE_MAX_TINS * CAKE_QUEUES,
++					      sizeof(atomic_t), GFP_KERNEL);
++	priv->cake_config.mq_txqs = kvcalloc(dev->num_tx_queues,
++					     sizeof(struct cake_mq_txq),
++					     GFP_KERNEL);
++	if (!priv->cake_config.mq_hosts || !priv->cake_config.mq_txqs)
++		return -ENOMEM;
++	priv->cake_config.mq_ntxqs = dev->num_tx_queues;
++
+ 	ret = mq_init_common(sch, opt, extack, &cake_qdisc_ops);
+ 	if (ret)
+ 		return ret;
+@@ -3340,6 +3767,14 @@ static int cake_mq_change(struct Qdisc *
+ 	if (ret)
+ 		return ret;
+ 
++	/* the shares were worked out at the old rate: the sub-cakes go back to
++	 * the whole one until the next sync
++	 */
++	spin_lock_bh(&priv->cake_config.sync_lock);
++	for (ntx = 0; ntx < priv->cake_config.mq_ntxqs; ntx++)
++		WRITE_ONCE(priv->cake_config.mq_txqs[ntx].share, 0);
++	spin_unlock_bh(&priv->cake_config.sync_lock);
++
+ 	for (ntx = 0; ntx < dev->num_tx_queues; ntx++) {
+ 		struct Qdisc *chld = rtnl_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
+ 		struct cake_sched_data *qd = qdisc_priv(chld);
