@@ -6,10 +6,10 @@
  #include <linux/clk.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/sysfs.h>
+ #include <linux/string.h>
  
  /* Default time in millisecond to wait for emergency shutdown */
- #define FV_DEF_EMERG_SHUTDWN_TMO	10
-@@ -40,6 +42,7 @@ struct fixed_voltage_data {
+@@ -41,6 +43,7 @@ struct fixed_voltage_data {
  	struct clk *enable_clock;
  	unsigned int enable_counter;
  	int performance_state;
@@ -17,7 +17,7 @@
  };
  
  struct fixed_dev_type {
-@@ -47,6 +50,39 @@ struct fixed_dev_type {
+@@ -48,6 +51,39 @@ struct fixed_dev_type {
  	bool has_performance_state;
  };
  
@@ -57,7 +57,7 @@
  static int reg_clock_enable(struct regulator_dev *rdev)
  {
  	struct fixed_voltage_data *priv = rdev_get_drvdata(rdev);
-@@ -323,6 +359,7 @@ static int reg_fixed_voltage_probe(struc
+@@ -327,6 +363,7 @@ static int reg_fixed_voltage_probe(struc
  		return dev_err_probe(&pdev->dev, PTR_ERR(cfg.ena_gpiod),
  				     "can't get GPIO\n");
  
@@ -65,7 +65,7 @@
  	cfg.dev = &pdev->dev;
  	cfg.init_data = config->init_data;
  	cfg.driver_data = drvdata;
-@@ -334,6 +371,11 @@ static int reg_fixed_voltage_probe(struc
+@@ -338,6 +375,11 @@ static int reg_fixed_voltage_probe(struc
  		return dev_err_probe(&pdev->dev, PTR_ERR(drvdata->dev),
  				     "Failed to register regulator: %ld\n",
  				     PTR_ERR(drvdata->dev));
