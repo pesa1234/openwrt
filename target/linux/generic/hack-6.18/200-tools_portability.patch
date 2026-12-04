@@ -27,7 +27,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  # sysroots and flags or to avoid the GCC call in pure Clang builds.
 --- a/tools/include/linux/types.h
 +++ b/tools/include/linux/types.h
-@@ -58,6 +58,7 @@ typedef unsigned long long	ullong;
+@@ -63,6 +63,7 @@ typedef unsigned long long	ullong;
  #define __user
  #endif
  #define __must_check
@@ -84,12 +84,15 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
   * skip_spaces - Removes leading whitespace from @str.
 --- a/tools/arch/x86/include/asm/insn.h
 +++ b/tools/arch/x86/include/asm/insn.h
-@@ -7,7 +7,7 @@
+@@ -7,7 +7,11 @@
   * Copyright (C) IBM Corporation, 2009
   */
  
--#include <asm/byteorder.h>
++#ifdef __linux__
+ #include <asm/byteorder.h>
++#else
 +#include <linux/kernel.h>
++#endif
  /* insn_attr_t is defined in inat.h */
  #include "inat.h" /* __ignore_sync_check__ */
  

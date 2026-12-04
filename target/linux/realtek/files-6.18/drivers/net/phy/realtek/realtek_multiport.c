@@ -7,6 +7,8 @@
 #include <linux/module.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/ethtool_netlink.h>
+#include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/phy.h>
 #include <linux/netdevice.h>
@@ -39,6 +41,16 @@
 #define RTL821X_PAGE_PATCH		0x0b82
 #define RTL821X_MAC_SDS_PAGE(sds, page)	(0x404 + (sds) * 0x20 + (page))
 
+#define RTL_PHYSR			MII_RESV2
+#define RTL_PHYSR_DUPLEX		BIT(3)
+#define RTL_PHYSR_SPEEDL		GENMASK(5, 4)
+#define RTL_PHYSR_SPEEDH		GENMASK(10, 9)
+#define RTL_PHYSR_MASTER		BIT(11)
+#define RTL_PHYSR_SPEED_MASK		(RTL_PHYSR_SPEEDL | RTL_PHYSR_SPEEDH)
+
+#define RTL821X_SRAM_ADDR		0x1b
+#define RTL821X_SRAM_DATA		0x1c
+
 #define RTL821X_PHYCR2			0x19
 #define RTL821X_PHYCR2_PHY_EEE_ENABLE	BIT(5)
 
@@ -69,7 +81,8 @@
 
 struct rtl821x_shared_priv {
 	int base_addr;
-	bool setup_done;	/* the chip has been set up (RTL8214QF) */
+	unsigned long ports;	/* the PHYs that joined, by their offset from base_addr */
+	bool setup_done;	/* the package has been set up (RTL8214QF) */
 };
 
 struct rtl8214fc_priv {
@@ -78,13 +91,18 @@ struct rtl8214fc_priv {
 	atomic_t link_down_latched;
 };
 
-static int rtl821x_package_join(struct phy_device *phydev, unsigned int ports)
+/*
+ * Joins the package of up to @phys PHYs of @phydev: that of its ethernet-phy-package node or,
+ * without one and unless @require_package, that at the address aligned to @phys.
+ */
+static int rtl821x_package_join(struct phy_device *phydev, unsigned int phys,
+				bool require_package)
 {
 	struct device *dev = &phydev->mdio.dev;
 	struct device_node *parent __free(device_node) = of_get_parent(dev->of_node);
 	struct rtl821x_shared_priv *shared_priv;
 	u32 addr = phydev->mdio.addr;
-	u32 base_addr = addr & ~(ports - 1);
+	u32 base_addr = addr & ~(phys - 1);
 	int ret;
 
 	if (of_node_name_eq(parent, "ethernet-phy-package")) {
@@ -92,11 +110,12 @@ static int rtl821x_package_join(struct phy_device *phydev, unsigned int ports)
 		if (ret)
 			return dev_err_probe(dev, ret, "Missing or invalid PHY package reg\n");
 
-		if (base_addr > PHY_MAX_ADDR - ports ||
-		    addr < base_addr || addr - base_addr >= ports)
+		if (addr < base_addr || addr - base_addr >= phys)
 			return dev_err_probe(dev, -EINVAL,
 					     "Invalid %u-port PHY package base %u for PHY %u\n",
-					     ports, base_addr, addr);
+					     phys, base_addr, addr);
+	} else if (require_package) {
+		return dev_err_probe(dev, -EINVAL, "PHY must be in an ethernet-phy-package node\n");
 	}
 
 	ret = devm_phy_package_join(dev, phydev, base_addr, sizeof(*shared_priv));
@@ -105,6 +124,7 @@ static int rtl821x_package_join(struct phy_device *phydev, unsigned int ports)
 
 	shared_priv = phy_package_get_priv(phydev);
 	shared_priv->base_addr = base_addr;
+	set_bit(addr - base_addr, &shared_priv->ports);
 
 	return 0;
 }
@@ -433,14 +453,36 @@ static int rtl8214fc_read_status(struct phy_device *phydev)
 /*
  * RTL8214QF: quad 1000BASE-X fibre PHY with clause 37 registers, documented with a QSGMII
  * interface. Two of them can also share one XSGMII SerDes, as on the Acorid GLS7700-24F8G-4X: the
- * master carries all eight ports, the slave reaches it through the master (slave SerDes S0 to
- * master S1). Only that setup is tested, and the link between the two chips only trains when
- * they leave reset. Pages: 0x1xx SerDes S0, 0x3xx S1, 0x400-0x7ff the SerDes of ports 0-3.
+ * primary carries all eight ports to the switch, the secondary reaches it through the primary
+ * (secondary SerDes S0 to primary S1). Each chip is described in a PHY package node; coupled chips
+ * share one of eight ports, the secondary at its base address and the primary 4 above. Only that
+ * setup is tested. Pages: 0x1xx SerDes S0, 0x3xx S1, 0x400-0x7ff the SerDes of ports 0-3.
  * Undocumented registers follow the vendor SDK.
  */
+#define RTL8214QF_PORTS			4
+#define RTL8214QF_PACKAGE_CHIPS		2
+#define RTL8214QF_PACKAGE_PORTS		(RTL8214QF_PACKAGE_CHIPS * RTL8214QF_PORTS)
+
 #define RTL8214QF_CHIP_MODE		0x11	/* page 0 */
 #define   RTL8214QF_CHIP_MODE_MASK	GENMASK(3, 0)
-#define   RTL8214QF_CHIP_MODE_SLAVE	0xb
+#define   RTL8214QF_CHIP_MODE_SECONDARY	0xb
+#define   RTL8214QF_CHIP_MODE_PRIMARY	0xd
+
+/*
+ * Write-only. The vendor SDK writes 6 to finish the setup of a chip; it also (re)trains the link
+ * between coupled chips, which no SerDes reset does once the link failed to train.
+ */
+#define RTL8214QF_SDS_START		0x15	/* page 1 */
+#define   RTL8214QF_SDS_START_ALL	0x6
+
+#define RTL8214QF_PAGE_S0_STATUS	0x107
+#define RTL8214QF_PAGE_S1_STATUS	0x307
+#define RTL8214QF_SDS_STATUS		0x15
+#define   RTL8214QF_SDS_STATUS_SYNC	GENMASK(8, 0)	/* all XSGMII channels in sync */
+
+/* The link between coupled chips is in sync within about 100 ms of a start */
+#define RTL8214QF_LINK_SYNC_POLL_US	(10 * USEC_PER_MSEC)
+#define RTL8214QF_LINK_SYNC_TIMEOUT_US	(500 * USEC_PER_MSEC)
 
 #define RTL8214QF_PAGE_FIBRE_CTRL	0x5
 #define RTL8214QF_FIBRE_CTRL(port)	(0x14 + (port))
@@ -463,7 +505,7 @@ static int rtl8214fc_read_status(struct phy_device *phydev)
 
 /*
  * Net effect of the vendor SDK patch sequence, measured by register dumps after a cold power-on
- * and after the vendor firmware setup: the changes common to all chips, and those of the master
+ * and after the vendor firmware setup: the changes common to all chips, and those of a primary
  * only. Registers that ignore writes are left out. Without it autonegotiation never completes.
  */
 static const struct rtl821x_reg_sequence rtl8214qf_init_common[] = {
@@ -497,7 +539,7 @@ static const struct rtl821x_reg_sequence rtl8214qf_init_common[] = {
 	{ 0x789, 20, 0xe002 }, { 0x790, 19, 0x5cd8 }, { 0x791, 20, 0xe002 },
 };
 
-static const struct rtl821x_reg_sequence rtl8214qf_init_master[] = {
+static const struct rtl821x_reg_sequence rtl8214qf_init_primary[] = {
 	{ 0x389, 20, 0x2527 }, { 0x38b, 16, 0x3e48 }, { 0x38b, 22, 0x7ffa },
 	{ 0x38d, 17, 0xffd0 }, { 0x38d, 19, 0x7c17 }, { 0x38d, 20, 0x002d },
 	{ 0x3b9, 20, 0x2527 }, { 0x3bb, 16, 0x3e48 }, { 0x3bb, 22, 0x7ffa },
@@ -579,32 +621,44 @@ static int __rtl8214qf_port_sds_reset(struct phy_device *base, int port)
 	return __rtl8214qf_fibre_rx_reset(base, port);
 }
 
-static int __rtl8214qf_chip_init(struct phy_device *base)
+static int __rtl8214qf_start(struct phy_device *chip)
 {
-	int mode, ret;
+	return __rtl821x_write_paged(chip, 1, RTL8214QF_SDS_START, RTL8214QF_SDS_START_ALL);
+}
 
-	mode = __rtl821x_read_paged(base, 0, RTL8214QF_CHIP_MODE);
-	if (mode < 0)
-		return mode;
+static int __rtl8214qf_chip_mode(struct phy_device *chip)
+{
+	int mode = __rtl821x_read_paged(chip, RTL8XXX_PAGE_MAIN, RTL8214QF_CHIP_MODE);
 
-	ret = __rtl821x_multi_reg_write(base, rtl8214qf_init_common,
+	return mode < 0 ? mode : FIELD_GET(RTL8214QF_CHIP_MODE_MASK, mode);
+}
+
+static int __rtl8214qf_chip_init(struct phy_device *chip, int mode)
+{
+	int ret;
+
+	ret = __rtl821x_multi_reg_write(chip, rtl8214qf_init_common,
 					ARRAY_SIZE(rtl8214qf_init_common));
 	if (ret < 0)
 		return ret;
 
-	if (FIELD_GET(RTL8214QF_CHIP_MODE_MASK, mode) != RTL8214QF_CHIP_MODE_SLAVE) {
-		ret = __rtl821x_multi_reg_write(base, rtl8214qf_init_master,
-						ARRAY_SIZE(rtl8214qf_init_master));
+	if (mode != RTL8214QF_CHIP_MODE_SECONDARY) {
+		ret = __rtl821x_multi_reg_write(chip, rtl8214qf_init_primary,
+						ARRAY_SIZE(rtl8214qf_init_primary));
 		if (ret < 0)
 			return ret;
 	}
 
-	ret = __rtl8214qf_s0_reset(base);
+	ret = __rtl8214qf_s0_reset(chip);
 	if (ret < 0)
 		return ret;
 
-	for (int port = 0; port < 4; port++) {
-		ret = __rtl8214qf_port_sds_reset(base, port);
+	ret = __rtl8214qf_start(chip);
+	if (ret < 0)
+		return ret;
+
+	for (int port = 0; port < RTL8214QF_PORTS; port++) {
+		ret = __rtl8214qf_port_sds_reset(chip, port);
 		if (ret < 0)
 			return ret;
 	}
@@ -612,11 +666,152 @@ static int __rtl8214qf_chip_init(struct phy_device *base)
 	return 0;
 }
 
+/* Powers @ports of the package of @base down; @down records those it has powered down */
+static int __rtl8214qf_ports_power_down(struct phy_device *base, unsigned long ports,
+					unsigned long *down)
+{
+	unsigned int port;
+	int ret;
+
+	for_each_set_bit(port, &ports, RTL8214QF_PACKAGE_PORTS) {
+		ret = __mdiobus_modify_changed(base->mdio.bus, base->mdio.addr + port, MII_BMCR,
+					       BMCR_PDOWN, BMCR_PDOWN);
+		if (ret < 0)
+			return ret;
+		if (ret)
+			*down |= BIT(port);
+	}
+
+	return 0;
+}
+
+static int __rtl8214qf_ports_power_up(struct phy_device *base, unsigned long down)
+{
+	unsigned int port;
+	int ret = 0, err;
+
+	for_each_set_bit(port, &down, RTL8214QF_PACKAGE_PORTS) {
+		err = __mdiobus_modify(base->mdio.bus, base->mdio.addr + port, MII_BMCR,
+				       BMCR_PDOWN, 0);
+		if (!ret)
+			ret = err;
+	}
+
+	return ret;
+}
+
+/* Returns 1 if both ends of the link between coupled chips are in sync, 0 if not, or an error */
+static int __rtl8214qf_link_synced(struct phy_device *secondary, struct phy_device *primary)
+{
+	int s0, s1;
+
+	s0 = __rtl821x_read_paged(secondary, RTL8214QF_PAGE_S0_STATUS, RTL8214QF_SDS_STATUS);
+	if (s0 < 0)
+		return s0;
+
+	s1 = __rtl821x_read_paged(primary, RTL8214QF_PAGE_S1_STATUS, RTL8214QF_SDS_STATUS);
+	if (s1 < 0)
+		return s1;
+
+	return (s0 & s1 & RTL8214QF_SDS_STATUS_SYNC) == RTL8214QF_SDS_STATUS_SYNC;
+}
+
+/* Returns 1 once the link between coupled chips is in sync, 0 if it is not in time, or an error */
+static int __rtl8214qf_link_wait(struct phy_device *secondary, struct phy_device *primary)
+{
+	int ret, synced;
+
+	ret = read_poll_timeout(__rtl8214qf_link_synced, synced, synced != 0,
+				RTL8214QF_LINK_SYNC_POLL_US, RTL8214QF_LINK_SYNC_TIMEOUT_US, false,
+				secondary, primary);
+
+	return ret == -ETIMEDOUT ? 0 : ret ?: synced;
+}
+
+struct rtl8214qf_chip {
+	struct phy_device *phydev;	/* its first port */
+	int mode;
+};
+
+/*
+ * Sets up the chips of the package of @base. Coupled chips, a secondary and a primary, are set up
+ * with the ports of the package powered down, as their link only trains reliably while no port
+ * receives a signal.
+ */
+static int __rtl8214qf_setup(struct phy_device *base)
+{
+	struct rtl821x_shared_priv *shared_priv = phy_package_get_priv(base);
+	struct rtl8214qf_chip chips[RTL8214QF_PACKAGE_CHIPS] = { { .phydev = base } };
+	unsigned long down = 0;
+	int n = 1, ret, err;
+	bool coupled;
+
+	/* The secondary of coupled chips is at the base, the primary 4 ports above */
+	if (shared_priv->ports & GENMASK(RTL8214QF_PACKAGE_PORTS - 1, RTL8214QF_PORTS)) {
+		if (!(shared_priv->ports & BIT(RTL8214QF_PORTS))) {
+			phydev_err(base, "first port of the second RTL8214QF of the package is missing\n");
+			return -ENODEV;
+		}
+
+		chips[1].phydev = get_package_phy(base, RTL8214QF_PORTS);
+		n = 2;
+	}
+
+	for (int i = 0; i < n; i++) {
+		ret = __rtl8214qf_chip_mode(chips[i].phydev);
+		if (ret < 0)
+			goto out;
+		chips[i].mode = ret;
+	}
+
+	coupled = n == RTL8214QF_PACKAGE_CHIPS &&
+		  chips[0].mode == RTL8214QF_CHIP_MODE_SECONDARY &&
+		  chips[1].mode == RTL8214QF_CHIP_MODE_PRIMARY;
+	if (n == RTL8214QF_PACKAGE_CHIPS && !coupled)
+		phydev_warn(base, "RTL8214QF chip modes %#x and %#x are not of coupled chips\n",
+			    chips[0].mode, chips[1].mode);
+
+	if (coupled) {
+		ret = __rtl8214qf_ports_power_down(base, shared_priv->ports, &down);
+		if (ret)
+			goto out;
+	}
+
+	for (int i = 0; i < n; i++) {
+		ret = __rtl8214qf_chip_init(chips[i].phydev, chips[i].mode);
+		if (ret)
+			goto out;
+	}
+
+	if (coupled) {
+		ret = __rtl8214qf_link_wait(chips[0].phydev, chips[1].phydev);
+		if (ret < 0)
+			goto out;
+		if (!ret)
+			phydev_err(base, "RTL8214QF pair link did not train\n");
+	}
+	ret = 0;
+
+out:
+	/* Leave the chips at page 0, where phylib expects their registers */
+	for (int i = 0; i < n; i++) {
+		err = rtl821x_write_page(chips[i].phydev, RTL8XXX_PAGE_MAIN);
+		if (!ret)
+			ret = err;
+	}
+
+	err = __rtl8214qf_ports_power_up(base, down);
+	if (!ret)
+		ret = err;
+
+	return ret;
+}
+
 static int rtl8214qf_probe(struct phy_device *phydev)
 {
 	int ret;
 
-	ret = rtl821x_package_join(phydev, 4);
+	ret = rtl821x_package_join(phydev, RTL8214QF_PACKAGE_PORTS, true);
 	if (ret)
 		return ret;
 
@@ -626,30 +821,30 @@ static int rtl8214qf_probe(struct phy_device *phydev)
 }
 
 /*
- * The chip is set up once, through its first port, which must be described in DT. The bus stays
- * locked for the whole setup and only success is recorded, so the next port retries after an
- * error. The chip must not be reset later on; the MDIO controller only resets it before probing.
+ * The chips of a package are set up once, through its first port, under one bus lock. Only success
+ * is recorded, so the next port retries after an error. The chips must not be reset later on.
  */
 static int rtl8214qf_config_init(struct phy_device *phydev)
 {
 	struct rtl821x_shared_priv *shared_priv = phy_package_get_priv(phydev);
 	struct phy_device *base = get_base_phy(phydev);
-	int oldpage, ret = 0;
+	int ret = 0;
 
-	if (!base) {
-		phydev_err(phydev, "first port of the RTL8214QF is not described\n");
+	if (!base || base->shared != phydev->shared) {
+		phydev_err(phydev, "first port of the RTL8214QF package is missing\n");
 		return -ENODEV;
 	}
 
-	oldpage = phy_save_page(base);
-	if (oldpage >= 0 && !shared_priv->setup_done) {
-		ret = __rtl8214qf_chip_init(base);
+	phy_lock_mdio_bus(phydev);
+	if (!shared_priv->setup_done) {
+		ret = __rtl8214qf_setup(base);
 		if (ret)
 			phydev_err(phydev, "RTL8214QF setup failed: %d\n", ret);
 		shared_priv->setup_done = !ret;
 	}
+	phy_unlock_mdio_bus(phydev);
 
-	return phy_restore_page(base, oldpage, ret);
+	return ret;
 }
 
 static int rtl8214qf_get_features(struct phy_device *phydev)
@@ -860,12 +1055,12 @@ static const struct sfp_upstream_ops rtl8214fc_sfp_ops = {
 
 static int rtl8214c_phy_probe(struct phy_device *phydev)
 {
-	return rtl821x_package_join(phydev, 4);
+	return rtl821x_package_join(phydev, 4, false);
 }
 
 static int rtl8218x_phy_probe(struct phy_device *phydev)
 {
-	return rtl821x_package_join(phydev, 8);
+	return rtl821x_package_join(phydev, 8, false);
 }
 
 static int rtl821x_config_init(struct phy_device *phydev)
@@ -1060,7 +1255,7 @@ static int rtl8214fc_phy_probe(struct phy_device *phydev)
 	struct rtl8214fc_priv *priv;
 	int ret;
 
-	ret = rtl821x_package_join(phydev, 4);
+	ret = rtl821x_package_join(phydev, 4, false);
 	if (ret)
 		return ret;
 
@@ -1110,6 +1305,208 @@ static int rtl8214fc_phy_probe(struct phy_device *phydev)
 	return phy_sfp_probe(phydev, &rtl8214fc_sfp_ops);
 }
 
+/* rtlgen_decode_physr() and rtlgen_read_status() are copies from realtek_main.c */
+static void rtlgen_decode_physr(struct phy_device *phydev, int val)
+{
+	/* bit 3
+	 * 0: Half Duplex
+	 * 1: Full Duplex
+	 */
+	if (val & RTL_PHYSR_DUPLEX)
+		phydev->duplex = DUPLEX_FULL;
+	else
+		phydev->duplex = DUPLEX_HALF;
+
+	switch (val & RTL_PHYSR_SPEED_MASK) {
+	case 0x0000:
+		phydev->speed = SPEED_10;
+		break;
+	case 0x0010:
+		phydev->speed = SPEED_100;
+		break;
+	case 0x0020:
+		phydev->speed = SPEED_1000;
+		break;
+	case 0x0200:
+		phydev->speed = SPEED_10000;
+		break;
+	case 0x0210:
+		phydev->speed = SPEED_2500;
+		break;
+	case 0x0220:
+		phydev->speed = SPEED_5000;
+		break;
+	default:
+		break;
+	}
+
+	/* bit 11
+	 * 0: Slave Mode
+	 * 1: Master Mode
+	 */
+	if (phydev->speed >= 1000) {
+		if (val & RTL_PHYSR_MASTER)
+			phydev->master_slave_state = MASTER_SLAVE_STATE_MASTER;
+		else
+			phydev->master_slave_state = MASTER_SLAVE_STATE_SLAVE;
+	} else {
+		phydev->master_slave_state = MASTER_SLAVE_STATE_UNSUPPORTED;
+	}
+}
+
+static int rtlgen_read_status(struct phy_device *phydev)
+{
+	int ret, val;
+
+	ret = genphy_read_status(phydev);
+	if (ret < 0)
+		return ret;
+
+	if (!phydev->link)
+		return 0;
+
+	val = phy_read(phydev, RTL_PHYSR);
+	if (val < 0)
+		return val;
+
+	rtlgen_decode_physr(phydev, val);
+
+	return 0;
+}
+
+/*
+ * Cable test (RTCT) of the RTL8218B family, as in the vendor SDK. It only runs with the link down,
+ * so the PHY is forced to 1000/Full without autonegotiation first; phylib restarts
+ * autonegotiation when the test is done.
+ */
+#define RTL821X_RTCT_CTRL		0x11	/* page RTL821X_PAGE_GPHY */
+#define   RTL821X_RTCT_START		BIT(0)
+#define   RTL821X_RTCT_PAIRS		GENMASK(7, 4)
+#define   RTL821X_RTCT_DONE		BIT(15)
+
+/* The status bits are laid out as on the RTL8224 */
+#define RTL821X_RTCT_STATUS(pair)	(0x802a + (pair) * 4)	/* SRAM */
+#define   RTL821X_RTCT_CROSS_SHORT	BIT(7)
+#define   RTL821X_RTCT_PAIR_DONE	BIT(6)
+#define   RTL821X_RTCT_OK		BIT(5)
+#define   RTL821X_RTCT_SHORT		BIT(4)
+#define   RTL821X_RTCT_OPEN		BIT(3)
+#define   RTL821X_RTCT_MISMATCH		GENMASK(2, 1)
+#define RTL821X_RTCT_LENGTH(pair)	(0x802c + (pair) * 4)	/* SRAM */
+#define   RTL821X_RTCT_LENGTH_MASK	GENMASK(13, 0)		/* in units of 1.25 cm */
+
+#define RTL821X_LINK_DOWN_POLL_US	(10 * USEC_PER_MSEC)
+#define RTL821X_LINK_DOWN_TIMEOUT_US	USEC_PER_SEC
+
+static int rtl821x_sram_read(struct phy_device *phydev, u16 addr)
+{
+	int oldpage, ret = 0;
+
+	oldpage = phy_select_page(phydev, RTL821X_PAGE_GPHY);
+	if (oldpage >= 0) {
+		ret = __phy_write(phydev, RTL821X_SRAM_ADDR, addr);
+		if (!ret)
+			ret = __phy_read(phydev, RTL821X_SRAM_DATA);
+	}
+
+	return phy_restore_page(phydev, oldpage, ret);
+}
+
+/* phylib does not restart autonegotiation when the start fails, so BMCR is restored then */
+static int rtl821x_cable_test_start(struct phy_device *phydev)
+{
+	int bmcr, bmsr, ret;
+
+	bmcr = phy_read(phydev, MII_BMCR);
+	if (bmcr < 0)
+		return bmcr;
+
+	ret = phy_write(phydev, MII_BMCR, (bmcr & ~(BMCR_ANENABLE | BMCR_SPEED100 | BMCR_SPEED10)) |
+			BMCR_SPEED1000 | BMCR_FULLDPLX);
+	if (ret)
+		return ret;
+
+	ret = phy_read_poll_timeout(phydev, MII_BMSR, bmsr, !(bmsr & BMSR_LSTATUS),
+				    RTL821X_LINK_DOWN_POLL_US, RTL821X_LINK_DOWN_TIMEOUT_US, true);
+	if (!ret)
+		ret = phy_modify_paged(phydev, RTL821X_PAGE_GPHY, RTL821X_RTCT_CTRL,
+				       RTL821X_RTCT_DONE, RTL821X_RTCT_START | RTL821X_RTCT_PAIRS);
+	if (ret)
+		phy_write(phydev, MII_BMCR, bmcr);
+
+	return ret;
+}
+
+static int rtl821x_cable_test_result(int status)
+{
+	if (!(status & RTL821X_RTCT_PAIR_DONE))
+		return ETHTOOL_A_CABLE_RESULT_CODE_UNSPEC;
+	if (status & RTL821X_RTCT_SHORT)
+		return ETHTOOL_A_CABLE_RESULT_CODE_SAME_SHORT;
+	if (status & RTL821X_RTCT_CROSS_SHORT)
+		return ETHTOOL_A_CABLE_RESULT_CODE_CROSS_SHORT;
+	if (status & RTL821X_RTCT_OPEN)
+		return ETHTOOL_A_CABLE_RESULT_CODE_OPEN;
+	if (status & RTL821X_RTCT_MISMATCH)
+		return ETHTOOL_A_CABLE_RESULT_CODE_IMPEDANCE_MISMATCH;
+	if (status & RTL821X_RTCT_OK)
+		return ETHTOOL_A_CABLE_RESULT_CODE_OK;
+
+	return ETHTOOL_A_CABLE_RESULT_CODE_UNSPEC;
+}
+
+static int rtl821x_cable_test_report_pair(struct phy_device *phydev, unsigned int pair)
+{
+	int status, length, result, ret;
+
+	status = rtl821x_sram_read(phydev, RTL821X_RTCT_STATUS(pair));
+	if (status < 0)
+		return status;
+
+	result = rtl821x_cable_test_result(status);
+	ret = ethnl_cable_test_result(phydev, pair, result);
+	if (ret || result == ETHTOOL_A_CABLE_RESULT_CODE_OK ||
+	    result == ETHTOOL_A_CABLE_RESULT_CODE_UNSPEC)
+		return ret;
+
+	length = rtl821x_sram_read(phydev, RTL821X_RTCT_LENGTH(pair));
+	if (length < 0)
+		return length;
+
+	return ethnl_cable_test_fault_length(phydev, pair,
+					     FIELD_GET(RTL821X_RTCT_LENGTH_MASK, length) * 5 / 4);
+}
+
+static int rtl821x_cable_test_get_status(struct phy_device *phydev, bool *finished)
+{
+	int ret;
+
+	*finished = false;
+
+	ret = phy_read_paged(phydev, RTL821X_PAGE_GPHY, RTL821X_RTCT_CTRL);
+	if (ret < 0 || !(ret & RTL821X_RTCT_DONE))
+		return min(ret, 0);
+
+	*finished = true;
+
+	for (int pair = ETHTOOL_A_CABLE_PAIR_A; pair <= ETHTOOL_A_CABLE_PAIR_D; pair++) {
+		ret = rtl821x_cable_test_report_pair(phydev, pair);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/* The test is of the copper side; a combo port must use copper */
+static int rtl8214fc_cable_test_start(struct phy_device *phydev)
+{
+	if (rtl8214fc_media_is_fibre(phydev))
+		return -EOPNOTSUPP;
+
+	return rtl821x_cable_test_start(phydev);
+}
+
 static struct phy_driver rtl83xx_phy_driver[] = {
 	{
 		PHY_ID_MATCH_EXACT(PHY_ID_RTL8214C),
@@ -1137,7 +1534,10 @@ static struct phy_driver rtl83xx_phy_driver[] = {
 	{
 		.match_phy_device = rtl8214fc_match_phy_device,
 		.name		= "Realtek RTL8214FC",
+		.cable_test_get_status = rtl821x_cable_test_get_status,
+		.cable_test_start = rtl8214fc_cable_test_start,
 		.config_aneg	= rtl8214fc_config_aneg,
+		.flags		= PHY_POLL_CABLE_TEST,
 		.get_features	= rtl8214fc_get_features,
 		.get_tunable    = rtl8214fc_get_tunable,
 		.probe		= rtl8214fc_phy_probe,
@@ -1171,6 +1571,7 @@ static struct phy_driver rtl83xx_phy_driver[] = {
 		.probe		= rtl8218x_phy_probe,
 		.read_mmd	= rtl821x_read_mmd,
 		.read_page	= rtl821x_read_page,
+		.read_status	= rtlgen_read_status,
 		.resume		= genphy_resume,
 		.suspend	= genphy_suspend,
 		.write_mmd	= rtl821x_write_mmd,

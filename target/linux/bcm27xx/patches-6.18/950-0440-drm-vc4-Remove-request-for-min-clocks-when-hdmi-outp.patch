@@ -30,7 +30,7 @@ Signed-off-by: Dom Cobley <popcornmix@gmail.com>
 
 --- a/drivers/gpu/drm/vc4/vc4_hdmi.c
 +++ b/drivers/gpu/drm/vc4/vc4_hdmi.c
-@@ -895,6 +895,8 @@ static void vc4_hdmi_encoder_post_crtc_p
+@@ -896,6 +896,8 @@ static void vc4_hdmi_encoder_post_crtc_p
  
  	vc4_hdmi_disable_scrambling(encoder);
  
@@ -39,7 +39,7 @@ Signed-off-by: Dom Cobley <popcornmix@gmail.com>
  	clk_disable_unprepare(vc4_hdmi->pixel_bvb_clock);
  	clk_disable_unprepare(vc4_hdmi->pixel_clock);
  
-@@ -3100,6 +3102,8 @@ static int vc4_hdmi_runtime_suspend(stru
+@@ -3101,6 +3103,8 @@ static int vc4_hdmi_runtime_suspend(stru
  	spin_unlock_irqrestore(&vc4_hdmi->hw_lock, flags);
  
  	clk_disable_unprepare(vc4_hdmi->audio_clock);
@@ -50,7 +50,7 @@ Signed-off-by: Dom Cobley <popcornmix@gmail.com>
  	return 0;
 --- a/drivers/gpu/drm/vc4/vc4_hvs.c
 +++ b/drivers/gpu/drm/vc4/vc4_hvs.c
-@@ -2149,7 +2149,10 @@ static void vc4_hvs_unbind(struct device
+@@ -2159,7 +2159,10 @@ static void vc4_hvs_unbind(struct device
  		drm_mm_remove_node(node);
  	drm_mm_takedown(&vc4->hvs->lbm_mm);
  

@@ -133,8 +133,6 @@
 #define RTETH_930X_DMA_IF_TX_CUR_DESC_ADDR_CTRL	(0xE008)
 
 /* L2 features */
-#define RTETH_838X_TBL_ACCESS_CTRL_0		(0x6914)
-#define RTETH_838X_TBL_ACCESS_DATA_0(idx)	(0x6918 + ((idx) << 2))
 
 #define RTETH_838X_EEE_TX_TIMER_GIGA_CTRL	(0xaa04)
 #define RTETH_838X_EEE_TX_TIMER_GELITE_CTRL	(0xaa08)
@@ -197,6 +195,7 @@
 #define RTETH_RING_OWN_HW			BIT(0)
 #define RTETH_RING_WRAP				BIT(1)
 
+#define RTETH_RX_ALIGN_LEN			96
 #define RTETH_RX_RING_SIZE			128
 #define RTETH_RX_RINGS				2
 #define RTETH_TX_RING_SIZE			16
@@ -263,6 +262,7 @@ struct rteth_rx_info {
 	struct napi_struct	napi;
 	struct page_pool	*pool;
 	struct sk_buff		*skb; /* unprocessed SKB from last receive loop */
+	bool			more; /* last RX descriptor indicated a continuation */
 	struct page		*page[RTETH_RX_RING_SIZE];
 	unsigned int		offset[RTETH_RX_RING_SIZE];
 };
@@ -325,6 +325,8 @@ struct rteth_cfg {
 	int l2_tbl_flush_ctrl;
 	void (*confirm_disable_irqs)(struct rteth_ctrl *ctrl, unsigned long *rings);
 	void (*enable_rx_irq)(struct rteth_ctrl *ctrl, int ring);
+	struct sk_buff *(*create_skb)(struct rteth_rx_info *rx, struct page *page,
+				      unsigned int offset, unsigned int frag_len);
 	void (*create_tx_header)(struct rteth_frag *frag, unsigned int dest_port, int prio);
 	bool (*decode_tag)(struct rteth_frag *frag, struct rteth_dsa_tag *tag);
 	void (*hw_en_rxtx)(struct rteth_ctrl *ctrl);
