@@ -82,7 +82,7 @@ event need hardware validation on MT7986 and MT7981.
  		debugfs_create_file("vow_atf", 0600, dir, dev, &fops_vow_atf);
 --- a/mt7915/init.c
 +++ b/mt7915/init.c
-@@ -477,6 +477,14 @@ mt7915_init_wiphy(struct mt7915_phy *phy
+@@ -479,6 +479,14 @@ mt7915_init_wiphy(struct mt7915_phy *phy
  	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
  	ieee80211_hw_set(hw, SUPPORTS_TX_FRAG);
  
@@ -96,10 +96,10 @@ event need hardware validation on MT7986 and MT7981.
 +
  	hw->max_tx_fragments = 4;
  
- 	if (phy->dev->dbdc_support && is_mt7915(&dev->mt76))
+ 	if (phy->mt76->cap.has_2ghz) {
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -2211,10 +2211,14 @@ void mt7915_mac_work(struct work_struct
+@@ -2240,10 +2240,14 @@ void mt7915_mac_work(struct work_struct
  			if (i == mphy->band_idx) {
  				ret = mt7915_mcu_get_all_sta_info(&phy->dev->mt76,
  						MCU_PHY_PER_STA_TXRX_AIR_TIME);
@@ -117,7 +117,7 @@ event need hardware validation on MT7986 and MT7981.
  					dev_err(mphy->dev->dev, "Failed to query per-AC-queue packet counts.\n");
 --- a/mt7915/mcu.c
 +++ b/mt7915/mcu.c
-@@ -650,6 +650,9 @@ mt7915_mcu_rx_all_sta_info_event(struct
+@@ -704,6 +704,9 @@ mt7915_mcu_rx_all_sta_info_event(struct
  	if (sta_num > (skb->len - sizeof(*res)) / sizeof(res->airtime[0]))
  		return;
  
@@ -127,7 +127,7 @@ event need hardware validation on MT7986 and MT7981.
  	for (i = 0; i < sta_num; i++) {
  		u8 ac;
  		u16 wlan_idx;
-@@ -682,7 +685,12 @@ mt7915_mcu_rx_all_sta_info_event(struct
+@@ -736,7 +739,12 @@ mt7915_mcu_rx_all_sta_info_event(struct
  			msta = (struct mt7915_sta *)sta->drv_priv;
  			elapsed = jiffies_to_usecs(now - msta->airtime_last_update);
  			max_airtime = elapsed + max_t(u64, elapsed / 5, 100000);
@@ -154,7 +154,7 @@ event need hardware validation on MT7986 and MT7981.
  static const u32 mt7915_reg[] = {
  	[INT_SOURCE_CSR]		= 0xd7010,
  	[INT_MASK_CSR]			= 0xd7014,
-@@ -971,6 +976,7 @@ struct mt7915_dev *mt7915_mmio_probe(str
+@@ -985,6 +990,7 @@ struct mt7915_dev *mt7915_mmio_probe(str
  
  	dev = container_of(mdev, struct mt7915_dev, mt76);
  	dev->mt76.expose_airtime_fairness = expose_airtime_fairness;
@@ -164,7 +164,7 @@ event need hardware validation on MT7986 and MT7981.
  	if (ret)
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
-@@ -165,6 +165,8 @@ struct mt7915_sta {
+@@ -164,6 +164,8 @@ struct mt7915_sta {
  	struct list_head rc_list;
  	u32 airtime_ac[8];
  	unsigned long airtime_last_update;
@@ -173,7 +173,7 @@ event need hardware validation on MT7986 and MT7981.
  
  	int ack_signal;
  	struct ewma_avg_signal avg_ack_signal;
-@@ -426,6 +428,13 @@ struct mt7915_dev {
+@@ -436,6 +438,13 @@ struct mt7915_dev {
  	struct work_struct airtime_reset_work;
  	wait_queue_head_t reset_wait;
  	DECLARE_BITMAP(airtime_reset, MT76_N_WCIDS);

@@ -11,8 +11,8 @@ Signed-off-by: Michael-CY Lee <michael-cy.lee@mediatek.com>
 
 --- a/mt76_connac_mac.c
 +++ b/mt76_connac_mac.c
-@@ -411,6 +411,8 @@ mt76_connac2_mac_write_txwi_80211(struct
- 				  struct sk_buff *skb,
+@@ -410,6 +410,8 @@ mt76_connac2_mac_write_txwi_80211(struct
+ 				  struct sk_buff *skb, struct mt76_wcid *wcid,
  				  struct ieee80211_key_conf *key)
  {
 +	struct mt76_phy *mphy =
@@ -20,7 +20,7 @@ Signed-off-by: Michael-CY Lee <michael-cy.lee@mediatek.com>
  	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
  	struct ieee80211_mgmt *mgmt = (struct ieee80211_mgmt *)skb->data;
  	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-@@ -421,6 +423,14 @@ mt76_connac2_mac_write_txwi_80211(struct
+@@ -420,6 +422,14 @@ mt76_connac2_mac_write_txwi_80211(struct
  	u8 fc_type, fc_stype;
  	u32 val;
  

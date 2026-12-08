@@ -45,7 +45,7 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  	mt7915_mac_wtbl_update(dev, idx,
  			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
  
-@@ -1790,6 +1804,71 @@ mt7915_set_frag_threshold(struct ieee802
+@@ -1956,6 +1970,71 @@ mt7915_set_frag_threshold(struct ieee802
  }
  
  static int
@@ -117,7 +117,7 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  mt7915_set_radar_background(struct ieee80211_hw *hw,
  			    struct cfg80211_chan_def *chandef)
  {
-@@ -1935,6 +2014,7 @@ const struct ieee80211_ops mt7915_ops =
+@@ -2110,6 +2189,7 @@ const struct ieee80211_ops mt7915_ops =
  	.add_twt_setup = mt7915_mac_add_twt_setup,
  	.twt_teardown_request = mt7915_twt_teardown_request,
  	.set_frag_threshold = mt7915_set_frag_threshold,
@@ -127,19 +127,20 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  #ifdef CONFIG_MAC80211_DEBUGFS
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
-@@ -86,6 +86,8 @@
- 
- #define MT7915_RTS_LEN_THRES		0x92b
+@@ -92,6 +92,8 @@
+ #define MT7915_TSF_READ_TRIES		3
+ #define MT7915_TSF_READ_SPAN_US		1000
  
 +#define IP_DSCP_NUM			64
 +
  struct mt7915_vif;
  struct mt7915_sta;
  struct mt7915_dfs_pulse;
-@@ -187,6 +189,8 @@ struct mt7915_vif {
+@@ -194,6 +196,9 @@ struct mt7915_vif {
  
- 	struct ieee80211_tx_queue_params queue_params[IEEE80211_NUM_ACS];
- 	struct cfg80211_bitrate_mask bitrate_mask;
+ 	/* kept across a hardware restart, which adds the vif with no remove */
+ 	struct mt76_cntdwn cntdwn;
++
 +	/* QoS map support */
 +	u8 qos_map[IP_DSCP_NUM];
  };

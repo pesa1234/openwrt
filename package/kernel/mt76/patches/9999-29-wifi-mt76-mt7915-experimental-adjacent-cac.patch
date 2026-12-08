@@ -9,11 +9,9 @@ The background radar capability is exposed on 5 GHz MT7986 radios.
 The UCI zero_wait_dfs option controls use of this path in hostapd.
 Beacon continuity and RF radar detection still need hardware validation.
 ---
-diff --git a/mt7915/init.c b/mt7915/init.c
-index ac2877a..df92315 100644
 --- a/mt7915/init.c
 +++ b/mt7915/init.c
-@@ -447,6 +447,10 @@ mt7915_init_wiphy(struct mt7915_phy *phy)
+@@ -464,6 +464,10 @@ mt7915_init_wiphy(struct mt7915_phy *phy
  		wiphy_ext_feature_set(wiphy,
  				      NL80211_EXT_FEATURE_RADAR_BACKGROUND);
  
@@ -24,11 +22,9 @@ index ac2877a..df92315 100644
  	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
  	ieee80211_hw_set(hw, SUPPORTS_TX_ENCAP_OFFLOAD);
  	ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
-diff --git a/mt7915/mac.c b/mt7915/mac.c
-index 4a16ee5..e949703 100644
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -2202,6 +2202,38 @@ mt7915_dfs_init_radar_specs(struct mt7915_phy *phy)
+@@ -2357,6 +2357,38 @@ mt7915_dfs_init_radar_specs(struct mt791
  	return mt7915_mcu_set_pulse_th(dev, &radar_specs->pulse_th);
  }
  
@@ -67,11 +63,9 @@ index 4a16ee5..e949703 100644
  int mt7915_dfs_init_radar_detector(struct mt7915_phy *phy)
  {
  	struct mt7915_dev *dev = phy->dev;
-diff --git a/mt7915/main.c b/mt7915/main.c
-index d73ddc7..41c905d 100644
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -397,12 +397,76 @@ static void mt7915_remove_interface(struct ieee80211_hw *hw,
+@@ -402,12 +402,76 @@ static void mt7915_remove_interface(stru
  	mt76_wcid_cleanup(&dev->mt76, &msta->wcid);
  }
  
@@ -148,7 +142,7 @@ index d73ddc7..41c905d 100644
  	if (dev->cal) {
  		ret = mt7915_mcu_apply_tx_dpd(phy);
  		if (ret)
-@@ -789,6 +853,8 @@ mt7915_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+@@ -794,6 +858,8 @@ mt7915_start_ap(struct ieee80211_hw *hw,
  	if (err)
  		goto out;
  	err = mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, false);
@@ -157,7 +151,7 @@ index d73ddc7..41c905d 100644
  out:
  	mutex_unlock(&dev->mt76.mutex);
  
-@@ -799,9 +865,16 @@ static void
+@@ -804,9 +870,16 @@ static void
  mt7915_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  	       struct ieee80211_bss_conf *link_conf)
  {
@@ -174,7 +168,7 @@ index d73ddc7..41c905d 100644
  	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
  	mutex_unlock(&dev->mt76.mutex);
  }
-@@ -1977,6 +2050,49 @@ mt7915_set_radar_background(struct ieee80211_hw *hw,
+@@ -2150,6 +2223,49 @@ mt7915_set_radar_background(struct ieee8
  	int ret = -EINVAL;
  	bool running;
  
@@ -224,11 +218,9 @@ index d73ddc7..41c905d 100644
  	mutex_lock(&dev->mt76.mutex);
  
  	if (dev->mt76.region == NL80211_DFS_UNSET)
-diff --git a/mt7915/mcu.c b/mt7915/mcu.c
-index 09136dc..b325c99 100644
 --- a/mt7915/mcu.c
 +++ b/mt7915/mcu.c
-@@ -317,12 +317,27 @@ mt7915_mcu_rx_radar_detected(struct mt7915_dev *dev, struct sk_buff *skb)
+@@ -368,12 +368,27 @@ mt7915_mcu_rx_radar_detected(struct mt79
  {
  	struct mt76_phy *mphy = &dev->mt76.phy;
  	struct mt7915_phy *phy;
@@ -256,7 +248,7 @@ index 09136dc..b325c99 100644
  	switch (r->rdd_idx) {
  	case MT_RDD_IDX_BAND0:
  		break;
-@@ -350,6 +365,12 @@ mt7915_mcu_rx_radar_detected(struct mt7915_dev *dev, struct sk_buff *skb)
+@@ -401,6 +416,12 @@ mt7915_mcu_rx_radar_detected(struct mt79
  	phy = (struct mt7915_phy *)mphy->priv;
  	chandef = &phy->mt76->chandef;
  
@@ -269,7 +261,7 @@ index 09136dc..b325c99 100644
  	if (phy->rdd_hw_value == chandef->chan->hw_value) {
  		dev_info(dev->mt76.dev,
  			 "%s: radar detection for channel=%u in progress, ignore r->rdd_idx=%d\n",
-@@ -3164,6 +3185,19 @@ int mt7915_mcu_set_chan_info(struct mt7915_phy *phy, int cmd)
+@@ -3583,6 +3604,19 @@ int mt7915_mcu_set_chan_info(struct mt79
  		req.center_ch2 = ieee80211_frequency_to_channel(freq2);
  	}
  
@@ -289,7 +281,7 @@ index 09136dc..b325c99 100644
  	return mt76_mcu_send_msg(&dev->mt76, cmd, &req, sizeof(req), true);
  }
  
-@@ -5100,6 +5134,21 @@ int mt7915_set_muru_cfg(struct mt7915_phy *phy, u8 action, u8 val)
+@@ -5553,6 +5587,21 @@ int mt7915_set_muru_cfg(struct mt7915_ph
          }
  }
  
@@ -311,11 +303,9 @@ index 09136dc..b325c99 100644
  void mt7915_mcu_set_ppdu_tx_type(struct mt7915_phy *phy, u8 ppdu_type)
  {
  	struct mt7915_dev *dev = phy->dev;
-diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
-index 8c90917..f699e08 100644
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
-@@ -335,6 +335,7 @@ struct mt7915_phy {
+@@ -343,6 +343,7 @@ struct mt7915_phy {
  	u8 slottime;
  
  	u16 rdd_hw_value;
@@ -323,7 +313,7 @@ index 8c90917..f699e08 100644
  
  	u32 trb_ts;
  
-@@ -408,6 +409,11 @@ struct mt7915_dev {
+@@ -417,6 +418,11 @@ struct mt7915_dev {
  	struct cfg80211_chan_def rdd2_chandef;
  	struct mt7915_phy *rdd2_phy;
  
@@ -335,15 +325,15 @@ index 8c90917..f699e08 100644
  	u16 chainmask;
  	u16 chainshift;
  	u32 hif_idx;
-@@ -710,6 +716,7 @@ int mt7915_mcu_add_smps(struct mt7915_dev *dev, struct ieee80211_vif *vif,
- 			struct ieee80211_sta *sta);
+@@ -732,6 +738,7 @@ int mt7915_mcu_set_wtbl_rx(struct mt7915
+ 			   bool enable);
  int mt7915_set_channel(struct mt76_phy *mphy);
  int mt7915_mcu_set_chan_info(struct mt7915_phy *phy, int cmd);
 +int mt7915_mcu_set_adjacent_su(struct mt7915_phy *phy, bool enable);
  int mt7915_mcu_set_tx(struct mt7915_dev *dev, struct ieee80211_vif *vif);
  int mt7915_mcu_update_edca(struct mt7915_dev *dev, void *req);
  int mt7915_mcu_set_fixed_rate_ctrl(struct mt7915_dev *dev,
-@@ -848,6 +855,9 @@ bool mt7915_rx_check(struct mt76_dev *mdev, void *data, int len);
+@@ -873,6 +880,9 @@ bool mt7915_rx_check(struct mt76_dev *md
  void mt7915_stats_work(struct work_struct *work);
  int mt76_dfs_start_rdd(struct mt7915_dev *dev, bool force);
  int mt7915_dfs_init_radar_detector(struct mt7915_phy *phy);

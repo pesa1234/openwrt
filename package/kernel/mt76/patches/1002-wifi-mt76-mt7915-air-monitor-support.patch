@@ -14,7 +14,7 @@ Subject: [PATCH] wifi: mt76: mt7915: air monitor support
 
 --- a/mt76_connac_mcu.h
 +++ b/mt76_connac_mcu.h
-@@ -1281,6 +1281,8 @@ enum {
+@@ -1327,6 +1327,8 @@ enum {
  	MCU_EXT_CMD_GROUP_PRE_CAL_INFO = 0xab,
  	MCU_EXT_CMD_DPD_PRE_CAL_INFO = 0xac,
  	MCU_EXT_CMD_PHY_STAT_INFO = 0xad,
@@ -25,7 +25,7 @@ Subject: [PATCH] wifi: mt76: mt7915: air monitor support
  	MCU_EXT_CMD_CSI_CTRL = 0xc2,
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -531,6 +531,10 @@ mt7915_mac_fill_rx(struct mt7915_dev *de
+@@ -544,6 +544,10 @@ mt7915_mac_fill_rx(struct mt7915_dev *de
  			seq_ctrl = le16_to_cpu(hdr->seq_ctrl);
  			qos_ctl = *ieee80211_get_qos_ctl(hdr);
  		}
@@ -38,28 +38,28 @@ Subject: [PATCH] wifi: mt76: mt7915: air monitor support
  		mt7915_wed_check_ppe(dev, &dev->mt76.q_rx[q], msta, skb,
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -875,6 +875,7 @@ int mt7915_mac_sta_event(struct mt76_dev
+@@ -973,6 +973,7 @@ int mt7915_mac_sta_event(struct mt76_dev
  {
  	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
  	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
 +	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
  	int i, ret;
- 	u32 addr;
  
-@@ -886,6 +887,10 @@ int mt7915_mac_sta_event(struct mt76_dev
+ 	switch (ev) {
+@@ -983,6 +984,10 @@ int mt7915_mac_sta_event(struct mt76_dev
  
- 		addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 30);
- 		mt76_rmw_field(dev, addr, GENMASK(7, 0), 0xa0);
-+		
+ 		mt7915_mac_sta_wtbl_set(dev, msta->wcid.idx);
+ 
 +#ifdef CONFIG_MTK_VENDOR
 +	mt7915_vendor_amnt_sta_remove(mvif->phy, sta);
 +#endif
- 
++
  		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, &msta->wcid, false);
  		if (ret)
+ 			return ret;
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
-@@ -238,6 +238,7 @@ struct csi_data {
+@@ -256,6 +256,7 @@ struct csi_data {
  
  	struct list_head node;
  };
@@ -67,7 +67,7 @@ Subject: [PATCH] wifi: mt76: mt7915: air monitor support
  struct csi_mac_filter {
  	struct list_head node;
  
-@@ -250,6 +251,33 @@ struct csi_mac_filter {
+@@ -268,6 +269,33 @@ struct csi_mac_filter {
  #define SHOW_CSI_MAC 2
  
  #define MAX_CSI_MAC_NUM 10
@@ -101,7 +101,7 @@ Subject: [PATCH] wifi: mt76: mt7915: air monitor support
  #endif
  
  struct mt7915_phy {
-@@ -315,6 +343,8 @@ struct mt7915_phy {
+@@ -335,6 +363,8 @@ struct mt7915_phy {
  		u32 interval;
  		u32 last_record;
  	} csi;
@@ -110,7 +110,7 @@ Subject: [PATCH] wifi: mt76: mt7915: air monitor support
  #endif
  };
  
-@@ -752,6 +782,9 @@ int mt7915_mcu_set_csi(struct mt7915_phy
+@@ -815,6 +845,9 @@ int mt7915_mcu_set_csi(struct mt7915_phy
  		       u8 cfg, u8 v1, u32 v2, u8 *mac_addr, u32 sta_interval);
  struct csi_mac_filter *mt7915_csi_mac_filter_find(struct mt7915_phy *phy, u8 *addr);
  void mt7915_csi_mac_filter_clear(struct mt7915_phy *phy);
