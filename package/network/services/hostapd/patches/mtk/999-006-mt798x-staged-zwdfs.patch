@@ -5,6 +5,10 @@ on the adjacent upper block, then use CSA to reach the configured
 80 or 160 MHz channel when it is available. Preserve ETSI CAC and
 radar safeguards, including NOP checks before 160 MHz expansion.
 
+The staged AP keeps primary 36: enable_staged_zwdfs sets
+no_pri_sec_switch, so a neighbor BSS on channel 40 cannot move the
+primary at the 40 MHz scan and leave the staged CAC unstarted.
+
 After radar on the staged 80 or 160 MHz channel, return to 36-48 so
 the staged CAC restarts when the NOP ends. Retry the staged CAC after
 an abort that was not caused by radar, such as a scan moving the
@@ -19,12 +23,15 @@ used; other drivers keep the generic mode.
 ---
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -3538,6 +3538,12 @@ static int hostapd_config_fill(struct ho
+@@ -3538,6 +3538,15 @@ static int hostapd_config_fill(struct ho
  		conf->acs_exclude_6ghz_non_psc = atoi(pos);
  	} else if (os_strcmp(buf, "enable_background_radar") == 0) {
  		conf->enable_background_radar = atoi(pos);
 +	} else if (os_strcmp(buf, "enable_staged_zwdfs") == 0) {
 +		conf->enable_staged_zwdfs = atoi(pos) == 1;
++		/* The staged AP must keep primary 36: a PRI/SEC switch after
++		 * the 40 MHz neighbor scan leaves the staged CAC unstarted. */
++		conf->no_pri_sec_switch = conf->enable_staged_zwdfs;
 +	} else if (os_strcmp(buf, "staged_zwdfs_channel") == 0) {
 +		conf->staged_zwdfs_channel = atoi(pos);
 +	} else if (os_strcmp(buf, "staged_zwdfs_width") == 0) {
