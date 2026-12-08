@@ -11,7 +11,7 @@ implement set_qos_map still use the mac80211 software mapping.
 
 --- a/net/mac80211/cfg.c
 +++ b/net/mac80211/cfg.c
-@@ -5282,29 +5282,102 @@ static void ieee80211_set_wakeup(struct
+@@ -5614,35 +5614,110 @@ static void ieee80211_set_wakeup(struct
  }
  #endif
  
@@ -54,10 +54,18 @@ implement set_qos_map still use the mac80211 software mapping.
  {
  	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
 -	struct mac80211_qos_map *new_qos_map, *old_qos_map;
+-	struct sta_info *sta;
 +	struct ieee80211_qos_map_update *update, *tmp;
 +	struct ieee80211_sub_if_data *vlan;
 +	LIST_HEAD(updates);
 +	int ret;
++
++	lockdep_assert_wiphy(wiphy);
++
++	/* AP VLANs use the queues and driver vif of their parent AP. */
++	if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN) {
++		if (!sdata->bss)
++			return -ENOLINK;
  
 -	if (qos_map) {
 -		new_qos_map = kzalloc_obj(*new_qos_map);
@@ -67,17 +75,19 @@ implement set_qos_map still use the mac80211 software mapping.
 -	} else {
 -		/* A NULL qos_map was passed to disable QoS mapping */
 -		new_qos_map = NULL;
-+	lockdep_assert_wiphy(wiphy);
-+
-+	/* AP VLANs use the queues and driver vif of their parent AP. */
-+	if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN) {
-+		if (!sdata->bss)
-+			return -ENOLINK;
-+
 +		sdata = container_of(sdata->bss,
 +				     struct ieee80211_sub_if_data, u.ap);
-+	}
-+
+ 	}
+ 
+-	old_qos_map = sdata_dereference(sdata->qos_map, sdata);
+-	rcu_assign_pointer(sdata->qos_map, new_qos_map);
+-	if (old_qos_map)
+-		kfree_rcu(old_qos_map, rcu_head);
+-
+-	/* ieee80211_sta_flow_prio() falls back to the QoS map */
+-	list_for_each_entry(sta, &sdata->local->sta_list, list)
+-		if (sta->sdata == sdata)
+-			drv_flow_offload_flush(sdata->local, sdata, sta, NULL);
 +	ret = ieee80211_prepare_qos_map_update(&updates, sdata, qos_map);
 +	if (ret)
 +		goto free_updates;
@@ -98,6 +108,7 @@ implement set_qos_map still use the mac80211 software mapping.
 +
 +	list_for_each_entry_safe(update, tmp, &updates, list) {
 +		struct mac80211_qos_map *old_qos_map;
++		struct sta_info *sta;
 +
 +		old_qos_map = sdata_dereference(update->sdata->qos_map,
 +						 update->sdata);
@@ -106,14 +117,17 @@ implement set_qos_map still use the mac80211 software mapping.
 +		if (old_qos_map)
 +			kfree_rcu(old_qos_map, rcu_head);
 +
++		/* ieee80211_sta_flow_prio() falls back to the QoS map */
++		list_for_each_entry(sta, &sdata->local->sta_list, list)
++			if (sta->sdata == update->sdata)
++				drv_flow_offload_flush(sdata->local,
++						       update->sdata, sta,
++						       NULL);
++
 +		list_del(&update->list);
 +		kfree(update);
- 	}
- 
--	old_qos_map = sdata_dereference(sdata->qos_map, sdata);
--	rcu_assign_pointer(sdata->qos_map, new_qos_map);
--	if (old_qos_map)
--		kfree_rcu(old_qos_map, rcu_head);
++	}
++
 +	return 0;
 +
 +free_updates:

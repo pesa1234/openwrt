@@ -15,7 +15,7 @@ Signed-off-by: Michael Lee <michael-cy.lee@mediatek.com>
 
 --- a/net/wireless/nl80211.c
 +++ b/net/wireless/nl80211.c
-@@ -3869,6 +3869,7 @@ static int nl80211_set_wiphy(struct sk_b
+@@ -4411,6 +4411,7 @@ static int nl80211_set_wiphy(struct sk_b
  			return -EINVAL;
  
  		if (netdev->ieee80211_ptr->iftype != NL80211_IFTYPE_AP &&
@@ -25,28 +25,27 @@ Signed-off-by: Michael Lee <michael-cy.lee@mediatek.com>
  
 --- a/net/mac80211/cfg.c
 +++ b/net/mac80211/cfg.c
-@@ -3447,15 +3447,14 @@ static int ieee80211_set_txq_params(stru
+@@ -3853,15 +3853,14 @@ static int ieee80211_set_txq_params(stru
  	p.cw_min = params->cwmin;
  	p.txop = params->txop;
  
 -	/*
 -	 * Setting tx queue params disables u-apsd because it's only
 -	 * called in master mode.
--	 */
--	p.uapsd = false;
 +	/* A station's U-APSD setting was negotiated at association time and
 +	 * must not be changed by an explicit EDCA parameter update.
-+	 */
+ 	 */
+-	p.uapsd = false;
 +	p.uapsd = sdata->vif.type == NL80211_IFTYPE_STATION ?
 +		  link->tx_conf[params->ac].uapsd : false;
  
- 	ieee80211_regulatory_limit_wmm_params(sdata, &p, params->ac);
+ 	ieee80211_regulatory_limit_wmm_params(link, &p, params->ac);
  
 -	link->tx_conf[params->ac] = p;
  	if (drv_conf_tx(local, link, params->ac, &p)) {
  		wiphy_debug(local->hw.wiphy,
  			    "failed to set TX queue parameters for AC %d\n",
-@@ -3463,6 +3466,8 @@ static int ieee80211_set_txq_params(stru
+@@ -3869,6 +3868,8 @@ static int ieee80211_set_txq_params(stru
  		return -EINVAL;
  	}
  

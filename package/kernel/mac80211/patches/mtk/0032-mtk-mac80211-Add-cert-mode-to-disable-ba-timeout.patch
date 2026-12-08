@@ -18,10 +18,10 @@ Signed-off-by: Michael-CY Lee <michael-cy.lee@mediatek.com>
 
 --- a/include/net/mac80211.h
 +++ b/include/net/mac80211.h
-@@ -3342,8 +3342,14 @@ struct ieee80211_hw {
- 	u32 max_mtu;
+@@ -3378,8 +3378,14 @@ struct ieee80211_hw {
  	const s8 *tx_power_levels;
  	u8 max_txpwr_levels_idx;
+ 	u32 beacon_lead;
 +	bool cert_mode;
  };
  
