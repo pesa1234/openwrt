@@ -366,7 +366,7 @@ static void rtldsa_931x_led_init(struct otto_dsa_priv *priv)
 			 rtl931x_read_debug_reg(priv, 0x0600 + i * 4));
 }
 
-const struct rtldsa_config rtldsa_931x_cfg = {
+const struct otto_dsa_cfg otto_dsa_931x_cfg = {
 	.switch_ops = &rtldsa_93xx_switch_ops,
 	.phylink_mac_ops = &otto_mac_93xx_phylink_ops,
 	.stp_init = otto_stp_931x_init,
@@ -374,7 +374,6 @@ const struct rtldsa_config rtldsa_931x_cfg = {
 	.n_mst = 128,
 	.num_lag_ids = 16,
 	.cpu_port = RTL931X_CPU_PORT,
-	.fib_entries = 16384, /* TODO: has 32K but code cannot handle that */
 	.l2_uc_tbl = RTL9310_TBL_L2_UC,
 	.l2_cam_tbl = RTL9310_TBL_L2_CAM_UC,
 	.stat_port_rst = RTL931X_STAT_PORT_RST,
@@ -421,6 +420,8 @@ const struct rtldsa_config rtldsa_931x_cfg = {
 		.rx_pause_mask = RTL931X_RX_PAUSE_EN,
 	},
 	.mac_force_mode_ctrl = otto_mac_931x_force_mode_ctrl,
+	.mac_force_mode_eee_mask = RTL931X_MAC_FORCE_EEE_MASK,
+	.mac_set_eee = otto_mac_931x_set_eee,
 	.mac_link_state_source_set = otto_mac_931x_link_state_source_set,
 	.mac_link_sts = RTL931X_MAC_LINK_STS,
 	.mac_port_ctrl = otto_mac_931x_port_ctrl,
@@ -463,6 +464,7 @@ const struct rtldsa_config rtldsa_931x_cfg = {
 	.set_receive_management_action = rtldsa_931x_set_receive_management_action,
 	.qos_queue_sched_set = otto_qos_931x_queue_sched_set,
 	.qos_queue_drops_update = otto_qos_931x_queue_drops_update,
+	.qos_red_set = otto_qos_931x_red_set,
 	.tc_egress_shaper_set = otto_tc_931x_egress_shaper_set,
 	.tc_max_burst = U16_MAX,
 	.qos_init = otto_qos_931x_init,

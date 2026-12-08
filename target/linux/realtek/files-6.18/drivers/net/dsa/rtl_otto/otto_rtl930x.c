@@ -388,7 +388,7 @@ static void rtl930x_led_init(struct otto_dsa_priv *priv)
 			rtl930x_read_debug_reg(priv, 0xcc00 + i * 4));
 }
 
-const struct rtldsa_config rtldsa_930x_cfg = {
+const struct otto_dsa_cfg otto_dsa_930x_cfg = {
 	.switch_ops = &rtldsa_93xx_switch_ops,
 	.phylink_mac_ops = &otto_mac_93xx_phylink_ops,
 	.stp_init = otto_stp_930x_init,
@@ -396,9 +396,9 @@ const struct rtldsa_config rtldsa_930x_cfg = {
 	.n_mst = 64,
 	.num_lag_ids = 16,
 	.cpu_port = RTL930X_CPU_PORT,
-	.fib_entries = 16384,
 	.l2_uc_tbl = RTL9300_TBL_L2_UC,
 	.l2_cam_tbl = RTL9300_TBL_L2_CAM_UC,
+	.l2_cam_nexthop = true,
 	.stat_port_rst = RTL930X_STAT_PORT_RST,
 	.stat_rst = RTL930X_STAT_RST,
 	.stat_port_std_mib = RTL930X_STAT_PORT_MIB_CNTR,
@@ -449,6 +449,7 @@ const struct rtldsa_config rtldsa_930x_cfg = {
 		.rx_pause_mask = RTL930X_RX_PAUSE_EN,
 		.media_mask = RTL930X_MEDIA_SEL,
 	},
+	.mac_force_mode_eee_mask = RTL930X_MAC_FORCE_EEE_MASK,
 	.mac_force_mode_ctrl = otto_mac_930x_force_mode_ctrl,
 	.mac_link_state_source_set = otto_mac_930x_link_state_source_set,
 	.mac_port_ctrl = otto_mac_930x_port_ctrl,
@@ -471,8 +472,7 @@ const struct rtldsa_config rtldsa_930x_cfg = {
 	.fast_age = otto_l2_930x_fast_age,
 	.trk_mbr_ctr = otto_lag_930x_trk_mbr_ctr,
 	.rma_bpdu_fld_pmask = RTL930X_RMA_BPDU_FLD_PMSK,
-	.init_eee = otto_mac_930x_init_eee,
-	.set_mac_eee = otto_mac_930x_set_eee,
+	.mac_set_eee = otto_mac_930x_set_eee,
 	.l2_hash_seed = otto_l2_930x_hash_seed,
 	.l2_hash_key = otto_l2_930x_hash_key,
 	.read_mcast_pmask = otto_l2_930x_read_mcast_pmask,

@@ -16,16 +16,21 @@ Dybcio.
 
 [Konrad: rebase, a whole lot of cleanup/fixes]
 [Robert: retain CPRv4, remove CPRh support, and adapt for IPQ APSS.]
+[Julius: no unbind or unload while the CPUs use the domains]
+[Julius: unwind only the genpds registered so far on probe errors]
+[Julius: report a missing vdd supply instead of failing in silence]
+[Julius: commit and ACK on the thread the interrupt was requested for]
 
 Link: https://lore.kernel.org/r/20240708-topic-cpr3h-v15-9-5bc8b8936489@linaro.org
 Signed-off-by: AngeloGioacchino Del Regno <angelogioacchino.delregno@somainline.org>
 Signed-off-by: Konrad Dybcio <konrad.dybcio@linaro.org>
 Signed-off-by: Robert Marko <robimarko@gmail.com>
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 ---
  drivers/pmdomain/qcom/Kconfig  |   21 +
  drivers/pmdomain/qcom/Makefile |    1 +
- drivers/pmdomain/qcom/cpr4.c   | 2194 ++++++++++++++++++++++++++++++++
- 3 files changed, 2216 insertions(+)
+ drivers/pmdomain/qcom/cpr4.c   | 2174 ++++++++++++++++++++++++++++++++
+ 3 files changed, 2196 insertions(+)
  create mode 100644 drivers/pmdomain/qcom/cpr4.c
 
 --- a/drivers/pmdomain/qcom/Kconfig
@@ -68,7 +73,7 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
  obj-$(CONFIG_QCOM_RPMHPD)	+= rpmhpd.o
 --- /dev/null
 +++ b/drivers/pmdomain/qcom/cpr4.c
-@@ -0,0 +1,2194 @@
+@@ -0,0 +1,2174 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (c) 2013-2020, The Linux Foundation. All rights reserved.
@@ -823,11 +828,11 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +	struct cpr_drv *drv = thread->drv;
 +	int i;
 +
++	disable_irq(drv->irq);
 +	mutex_lock(&drv->lock);
 +
 +	thread->restarting = true;
 +	cpr_ctl_disable(thread);
-+	disable_irq(drv->irq);
 +
 +	mutex_unlock(&drv->lock);
 +
@@ -1066,10 +1071,8 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +			dir = DOWN;
 +
 +		if (dir != NO_CHANGE) {
-+			for (i = 0; i < drv->desc->num_threads; i++) {
-+				thread = &drv->threads[i];
-+				cpr_scale(thread, dir);
-+			}
++			for (i = 0; i < drv->desc->num_threads; i++)
++				cpr_scale(&drv->threads[i], dir);
 +
 +			rc = cpr_commit_state(thread);
 +			if (rc)
@@ -1970,8 +1973,7 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +	const struct cpr_desc *desc = drv->desc;
 +	const struct cpr_thread_desc *tdesc = desc->threads[tid];
 +	struct cpr_thread *thread = &drv->threads[tid];
-+	bool pd_registered = false;
-+	int ret, i;
++	int ret;
 +
 +	if (tdesc->step_quot_init_min > CPR4_CPR_STEP_QUOT_MIN_MASK ||
 +	    tdesc->step_quot_init_max > CPR4_CPR_STEP_QUOT_MAX_MASK)
@@ -2023,9 +2025,7 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +
 +	ret = pm_genpd_init(&thread->pd, NULL, false);
 +	if (ret < 0)
-+		goto fail;
-+	else
-+		pd_registered = true;
++		return ret;
 +
 +	INIT_WORK(&thread->restart_work, cpr_restart_worker);
 +
@@ -2034,17 +2034,12 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +						IRQF_ONESHOT |
 +						IRQF_TRIGGER_RISING,
 +						"cpr", thread);
-+	if (ret)
-+		goto fail;
++	if (ret) {
++		pm_genpd_remove(&thread->pd);
++		return ret;
++	}
 +
 +	return 0;
-+
-+fail:
-+	/* Unregister all previously registered genpds */
-+	for (i = tid - pd_registered; i >= 0; i--)
-+		pm_genpd_remove(&drv->threads[i].pd);
-+
-+	return ret;
 +}
 +
 +/**
@@ -2151,7 +2146,8 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +
 +	drv->vreg = devm_regulator_get_optional(dev, "vdd");
 +	if (IS_ERR(drv->vreg))
-+		return PTR_ERR(drv->vreg);
++		return dev_err_probe(dev, PTR_ERR(drv->vreg),
++				     "failed to get the vdd supply\n");
 +
 +	if (desc->apm_threshold) {
 +		np = of_parse_phandle(dev->of_node, "qcom,apm-ctrl", 0);
@@ -2198,52 +2194,37 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +	for (i = 0; i < desc->num_threads; i++) {
 +		ret = cpr_thread_init(drv, i);
 +		if (ret)
-+			return ret;
++			goto unreg_genpd;
 +	}
 +
 +	/* Initialize global parameters */
 +	ret = cpr4_init_parameters(drv);
 +	if (ret)
-+		goto unreg_genpd;
++		goto unreg_all;
 +
 +	/* Write initial configuration on all threads */
 +	for (i = 0; i < desc->num_threads; i++) {
 +		ret = cpr_configure(&drv->threads[i]);
 +		if (ret)
-+			goto unreg_genpd;
++			goto unreg_all;
 +	}
 +
 +	ret = of_genpd_add_provider_onecell(dev->of_node, &drv->cell_data);
 +	if (ret)
-+		goto unreg_genpd;
++		goto unreg_all;
 +
-+	platform_set_drvdata(pdev, drv);
 +	cpr4_debugfs_init(drv);
 +
 +	return 0;
 +
++unreg_all:
++	i = desc->num_threads;
 +unreg_genpd:
-+	/* Clean up genpds */
-+	for (i = desc->num_threads - 1; i >= 0; i--)
++	/* Remove the genpds of the threads initialized so far */
++	while (i--)
 +		pm_genpd_remove(&drv->threads[i].pd);
 +
 +	return ret;
-+}
-+
-+static void cpr_remove(struct platform_device *pdev)
-+{
-+	struct cpr_drv *drv = platform_get_drvdata(pdev);
-+	int i;
-+
-+	of_genpd_del_provider(pdev->dev.of_node);
-+
-+	for (i = 0; i < drv->desc->num_threads; i++) {
-+		cpr_ctl_disable(&drv->threads[i]);
-+		cpr_irq_set(&drv->threads[i], 0);
-+		pm_genpd_remove(&drv->threads[i].pd);
-+	}
-+
-+	debugfs_remove_recursive(drv->debugfs);
 +}
 +
 +static const struct of_device_id cpr4_match_table[] = {
@@ -2251,15 +2232,19 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +};
 +MODULE_DEVICE_TABLE(of, cpr4_match_table);
 +
++/*
++ * The CPUs stay attached to the CPR domains for as long as the system
++ * runs, so the driver can be neither unbound nor unloaded.
++ */
 +static struct platform_driver cpr4_driver = {
 +	.probe		= cpr_probe,
-+	.remove		= cpr_remove,
 +	.driver		= {
 +		.name	= "qcom-cpr4",
 +		.of_match_table = cpr4_match_table,
++		.suppress_bind_attrs = true,
 +	},
 +};
-+module_platform_driver(cpr4_driver)
++builtin_platform_driver(cpr4_driver);
 +
 +MODULE_DESCRIPTION("Qualcomm CPR4 power domain driver");
 +MODULE_LICENSE("GPL");
