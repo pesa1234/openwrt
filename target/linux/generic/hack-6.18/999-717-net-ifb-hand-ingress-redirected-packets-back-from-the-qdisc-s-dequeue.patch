@@ -1,0 +1,209 @@
+Subject: [PATCH] net: ifb: hand ingress-redirected packets back from the
+ qdisc's dequeue
+
+ifb hands everything its qdisc sends back to the receive path from a
+tasklet: ifb_xmit() queues the packet on its queue's rq and schedules
+the tasklet, which takes the tx lock to move rq over, hands each packet
+back to its device (the netfilter ingress hook, the flowtable,
+forwarding) and takes the lock again to finish. With ingress shaping
+that is a TASKLET_SOFTIRQ round, two tx lock round trips and a cold
+packet for every packet or GRO batch the qdisc lets through.
+
+Add the direct_xmit parameter, off by default and writable at runtime.
+With it, ifb_xmit() hands a packet tc's ingress redirected back itself,
+where the qdisc's dequeue sends it, with the queue's tx lock held as
+sch_direct_xmit() holds it, when:
+- no tasklet run is pending: nothing is queued ahead of the packet and
+  the tasklet isn't using the queue (it clears tasklet_pending under
+  that lock, with both its lists empty), so packets stay in the order
+  the qdisc sent them;
+- the queue's qdisc can't send a packet straight past its queue
+  (TCQ_F_CAN_BYPASS: fq_codel or pfifo as root; CAKE, HTB and cake_mq's
+  sub-cakes never do), whose bypass may hold the qdisc's busylock across
+  the send: a packet sent on from here that came back to the same qdisc
+  would wait on it for ever;
+- this CPU isn't already inside a direct hand-back: what one ifb hands
+  back that reaches another ifb takes that one's tasklet, so the stack
+  grows by one receive path at most.
+Anything else, and egress redirects, take the tasklet as before. The
+hand-back itself is the tasklet's, moved into ifb_deliver(), so both
+ways do the same.
+
+ifb gets its own lock classes (netdev_lockdep_set_classes(), as a
+bridge's or a VLAN's), else lockdep reads the next device's tx lock
+(and its qdisc's busylock) taken inside ifb's as one lock taken twice.
+
+Based on MilkFlint's 722 (OddBlueDog), without its KUnit tests.
+
+---
+ drivers/net/ifb.c |  115 +++++++++++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 89 insertions(+), 26 deletions(-)
+
+--- a/drivers/net/ifb.c
++++ b/drivers/net/ifb.c
+@@ -33,11 +33,30 @@
+ #include <linux/interrupt.h>
+ #include <linux/moduleparam.h>
+ #include <linux/netfilter_netdev.h>
++#include <net/netdev_lock.h>
+ #include <net/pkt_sched.h>
+ #include <net/net_namespace.h>
+ 
+ #define TX_Q_LIMIT    32
+ 
++/* What ifb's qdisc sends goes back to the receive path from a tasklet, one
++ * softirq later. With direct_xmit, a packet tc's ingress redirected (ingress
++ * shaping) is handed back from ifb_xmit() itself, where the qdisc's dequeue
++ * sends it, when nothing is queued for the tasklet ahead of it: one tasklet
++ * round per packet fewer, and the packet still warm when forwarding or the
++ * flowtable takes it. Not under a qdisc that may send a packet straight past
++ * its queue (TCQ_F_CAN_BYPASS: fq_codel, pfifo...; CAKE never does): that
++ * bypass can hold the qdisc's busylock across the send, and a packet sent on
++ * from here that came back to the same qdisc would wait on it for ever. One
++ * level deep per CPU: what an ifb hands back that reaches another ifb takes
++ * that one's tasklet. Writable at runtime; off by default.
++ */
++static bool direct_xmit __read_mostly;
++module_param(direct_xmit, bool, 0644);
++MODULE_PARM_DESC(direct_xmit, "Hand ingress-redirected packets back from the qdisc's dequeue rather than from a tasklet, under a qdisc without bypass (CAKE)");
++
++static DEFINE_PER_CPU(bool, ifb_in_direct);
++
+ struct ifb_q_stats {
+ 	u64 packets;
+ 	u64 bytes;
+@@ -132,6 +151,43 @@ static int ifb_nf_ingress(struct sk_buff
+ 	return ret;
+ }
+ 
++/* Hands one packet back to the device it came in on (from_ingress), or sends
++ * it out of the one it was leaving by. False: that device is gone, and the
++ * packet was freed.
++ */
++static bool ifb_deliver(struct ifb_q_private *txp, struct sk_buff *skb)
++{
++	/* Skip tc and netfilter to prevent redirection loop. */
++	skb->redirected = 0;
++#ifdef CONFIG_NET_CLS_ACT
++	skb->tc_skip_classify = 1;
++#endif
++	nf_skip_egress(skb, true);
++
++	ifb_update_q_stats(&txp->tx_stats, skb->len);
++
++	rcu_read_lock();
++	skb->dev = dev_get_by_index_rcu(dev_net(txp->dev), skb->skb_iif);
++	if (!skb->dev) {
++		rcu_read_unlock();
++		dev_kfree_skb(skb);
++		txp->dev->stats.tx_dropped++;
++		return false;
++	}
++	rcu_read_unlock();
++	skb->skb_iif = txp->dev->ifindex;
++
++	if (!skb->from_ingress) {
++		dev_queue_xmit(skb);
++	} else {
++		skb_pull_rcsum(skb, skb->mac_len);
++		if (ifb_nf_ingress(skb) < 0)
++			return true;
++		netif_receive_skb(skb);
++	}
++	return true;
++}
++
+ static void ifb_ri_tasklet(struct tasklet_struct *t)
+ {
+ 	struct ifb_q_private *txp = from_tasklet(txp, t, ifb_tasklet);
+@@ -148,36 +204,11 @@ static void ifb_ri_tasklet(struct taskle
+ 	}
+ 
+ 	while ((skb = __skb_dequeue(&txp->tq)) != NULL) {
+-		/* Skip tc and netfilter to prevent redirection loop. */
+-		skb->redirected = 0;
+-#ifdef CONFIG_NET_CLS_ACT
+-		skb->tc_skip_classify = 1;
+-#endif
+-		nf_skip_egress(skb, true);
+-
+-		ifb_update_q_stats(&txp->tx_stats, skb->len);
+-
+-		rcu_read_lock();
+-		skb->dev = dev_get_by_index_rcu(dev_net(txp->dev), skb->skb_iif);
+-		if (!skb->dev) {
+-			rcu_read_unlock();
+-			dev_kfree_skb(skb);
+-			txp->dev->stats.tx_dropped++;
++		if (!ifb_deliver(txp, skb)) {
+ 			if (skb_queue_len(&txp->tq) != 0)
+ 				goto resched;
+ 			break;
+ 		}
+-		rcu_read_unlock();
+-		skb->skb_iif = txp->dev->ifindex;
+-
+-		if (!skb->from_ingress) {
+-			dev_queue_xmit(skb);
+-		} else {
+-			skb_pull_rcsum(skb, skb->mac_len);
+-			if (ifb_nf_ingress(skb) < 0)
+-				continue;
+-			netif_receive_skb(skb);
+-		}
+ 	}
+ 
+ 	if (__netif_tx_trylock(txq)) {
+@@ -239,6 +270,12 @@ static int ifb_dev_init(struct net_devic
+ 	if (!txp)
+ 		return -ENOMEM;
+ 	dp->tx_private = txp;
++	/* ifb's own lock classes, as a bridge's or a VLAN's: what direct_xmit
++	 * hands back is sent on with ifb's tx lock held, and lockdep would
++	 * otherwise take the next device's tx lock (and its qdisc's busylock)
++	 * for the same lock taken twice
++	 */
++	netdev_lockdep_set_classes(dev);
+ 	for (i = 0; i < dev->num_tx_queues; i++,txp++) {
+ 		txp->txqnum = i;
+ 		txp->dev = dev;
+@@ -399,6 +436,25 @@ static u16 ifb_select_queue(struct net_d
+ 	return reciprocal_scale(skb_get_hash(skb), qcount);
+ }
+ 
++/* direct_xmit's conditions, with the queue's tx lock held (as
++ * sch_direct_xmit() holds it around ifb_xmit()): no tasklet run pending, so
++ * nothing queued ahead of this packet and the tasklet not using the queue
++ * (it clears tasklet_pending under the same lock, with both its lists
++ * empty)
++ */
++static bool ifb_direct_ok(struct ifb_q_private *txp, const struct sk_buff *skb)
++{
++	struct netdev_queue *txq;
++	const struct Qdisc *q;
++
++	if (!READ_ONCE(direct_xmit) || !skb->from_ingress ||
++	    txp->tasklet_pending || __this_cpu_read(ifb_in_direct))
++		return false;
++	txq = netdev_get_tx_queue(txp->dev, txp->txqnum);
++	q = rcu_dereference_bh(txq->qdisc);
++	return q && !(q->flags & TCQ_F_CAN_BYPASS);
++}
++
+ static netdev_tx_t ifb_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	struct ifb_dev_private *dp = netdev_priv(dev);
+@@ -412,6 +468,13 @@ static netdev_tx_t ifb_xmit(struct sk_bu
+ 		return NETDEV_TX_OK;
+ 	}
+ 
++	if (ifb_direct_ok(txp, skb)) {
++		__this_cpu_write(ifb_in_direct, true);
++		ifb_deliver(txp, skb);
++		__this_cpu_write(ifb_in_direct, false);
++		return NETDEV_TX_OK;
++	}
++
+ 	if (skb_queue_len(&txp->rq) >= dev->tx_queue_len)
+ 		netif_tx_stop_queue(netdev_get_tx_queue(dev, txp->txqnum));
+ 
