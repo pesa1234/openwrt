@@ -1,0 +1,92 @@
+Subject: [PATCH] net: ifb: run the netfilter ingress hook on what it hands
+ back
+
+Ingress shaping redirects a packet to ifb from its device's tc ingress,
+which runs before the device's netfilter ingress hook, and the receive
+path skips both for what ifb hands back (tc_skip_classify). A
+flowtable's fast path, which lives on that hook, so never saw shaped
+traffic: with SQM's ingress shaping, software flow offloading only ever
+offloaded uploads, and every download took the slow path. Other netdev
+ingress chains didn't see the shaped downloads either.
+
+Add the nf_ingress parameter, off by default and writable at runtime.
+With it, ifb runs the device's netfilter ingress hook on the packet
+before handing it back, when the device has one: a flowtable there
+offloads the download after its shaping (pppoe-wan's, with 999-714). It
+can't send the packet round again: netfilter's fwd and dup don't mark
+it redirected, and ifb_xmit() drops what isn't.
+
+The hook runs without ifb's skips (tc_skip_classify and the netfilter
+egress skip), which are for the receive path: what the flowtable
+forwards leaves by another device, whose tc must see it, or a LAN
+port's redirect to an ifb of its own would let every shaped download
+by. They're set again when the hook gives the packet back.
+
+Based on MilkFlint's 708 and 724 (OddBlueDog), put behind a parameter.
+
+---
+ drivers/net/ifb.c |   46 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+--- a/drivers/net/ifb.c
++++ b/drivers/net/ifb.c
+@@ -88,6 +88,50 @@ static void ifb_update_q_stats(struct if
+ 	u64_stats_update_end(&stats->sync);
+ }
+ 
++static bool nf_ingress __read_mostly;
++module_param(nf_ingress, bool, 0644);
++MODULE_PARM_DESC(nf_ingress, "Run the device's netfilter ingress hook on what ifb hands back, so a flowtable can offload shaped downloads");
++
++/* tc's ingress redirected the packet here before its device's netfilter
++ * ingress hook saw it, and the receive path skips both for what ifb hands
++ * back (tc_skip_classify). With nf_ingress, run that hook now, so a
++ * flowtable on the device can still take shaped traffic onto its fast path.
++ * It can't send the packet round again: netfilter's fwd and dup don't mark
++ * it redirected, and ifb_xmit() drops what isn't. Below zero: the hook took
++ * or dropped it.
++ *
++ * ifb's skips (tc_skip_classify, the netfilter egress skip) are for the
++ * receive path. What the hook forwards itself (the flowtable's fast path)
++ * leaves by another device, whose tc must see it: with tc_skip_classify
++ * still set, the first tc filter with actions on its way out (a LAN port's
++ * redirect to its own ifb, say) would let it by unseen, as if it were that
++ * ifb's own. So the hook runs without them, and they're set again for the
++ * receive path when it gives the packet back.
++ */
++static int ifb_nf_ingress(struct sk_buff *skb)
++{
++	int ret;
++
++	if (!READ_ONCE(nf_ingress) || !nf_hook_ingress_active(skb))
++		return 0;
++
++	skb_reset_network_header(skb);
++#ifdef CONFIG_NET_CLS_ACT
++	skb->tc_skip_classify = 0;
++#endif
++	nf_skip_egress(skb, false);
++	rcu_read_lock();
++	ret = nf_hook_ingress(skb);
++	rcu_read_unlock();
++	if (ret >= 0) {
++#ifdef CONFIG_NET_CLS_ACT
++		skb->tc_skip_classify = 1;
++#endif
++		nf_skip_egress(skb, true);
++	}
++	return ret;
++}
++
+ static void ifb_ri_tasklet(struct tasklet_struct *t)
+ {
+ 	struct ifb_q_private *txp = from_tasklet(txp, t, ifb_tasklet);
+@@ -130,6 +174,8 @@ static void ifb_ri_tasklet(struct taskle
+ 			dev_queue_xmit(skb);
+ 		} else {
+ 			skb_pull_rcsum(skb, skb->mac_len);
++			if (ifb_nf_ingress(skb) < 0)
++				continue;
+ 			netif_receive_skb(skb);
+ 		}
+ 	}
