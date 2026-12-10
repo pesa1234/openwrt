@@ -1,0 +1,123 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 11:34:15 +0100
+Subject: [PATCH] net: ethernet: mtk_eth_soc: sample the RSS rings for RX DIM
+ without races
+
+With RSS the four RX rings have NAPIs and interrupts of their own, on
+different CPUs, but one RX DIM: every ring's IRQ handler incremented
+eth->rx_events, and every ring's NAPI added to eth->rx_packets and
+eth->rx_bytes and ran net_dim() on eth->rx_dim, all without a lock.
+Increments got lost and net_dim()'s state machine could run on two CPUs
+at once, so the RX interrupt delay was chosen on wrong samples.
+
+Count per ring in struct mtk_napi, each counter written only by its own
+ring, and have one NAPI at a time sum them and run net_dim() under a
+trylock: a ring that finds it taken skips that sample.
+
+The PDMA interrupts are requested shared, and the handler counted an
+event before it checked that the interrupt was its ring's. Count only
+after that check: a call that returns IRQ_NONE isn't an event.
+
+mtk_handle_status_irq() reads FE_INT_STATUS2 on every poll, and with RSS
+all four rings' NAPIs ran it. Leave it to ring 0's NAPI and to the TX
+NAPI, which handles it as before.
+
+[Taken from MilkFlint's 990-05 (its DIM part) and 990-16 (the event
+ count), OddBlueDog/openwrt milkflint-25.12, ported to this tree's RSS
+ patches for 6.18.]
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2793,11 +2793,24 @@ rx_done:
+ 		mtk_update_rx_cpu_idx(eth, ring);
+ 	}
+ 
+-	eth->rx_packets += done;
+-	eth->rx_bytes += bytes;
+-	dim_update_sample(eth->rx_events, eth->rx_packets, eth->rx_bytes,
+-			  &dim_sample);
+-	net_dim(&eth->rx_dim, &dim_sample);
++	WRITE_ONCE(rx_napi->rx_packets, rx_napi->rx_packets + done);
++	WRITE_ONCE(rx_napi->rx_bytes, rx_napi->rx_bytes + bytes);
++	/* The rings share one interrupt delay, so one DIM samples them all:
++	 * whichever ring's NAPI gets here first, the others skip a sample.
++	 */
++	if (spin_trylock(&eth->rx_dim_sample_lock)) {
++		u32 events = 0, packets = 0, rbytes = 0;
++		int i;
++
++		for (i = 0; i < MTK_RX_NAPI_NUM; i++) {
++			events += READ_ONCE(eth->rx_napi[i].rx_events);
++			packets += READ_ONCE(eth->rx_napi[i].rx_packets);
++			rbytes += READ_ONCE(eth->rx_napi[i].rx_bytes);
++		}
++		dim_update_sample(events, packets, rbytes, &dim_sample);
++		net_dim(&eth->rx_dim, &dim_sample);
++		spin_unlock(&eth->rx_dim_sample_lock);
++	}
+ 
+ 	if (xdp_flush)
+ 		xdp_do_flush();
+@@ -3005,7 +3018,9 @@ static int mtk_napi_rx(struct napi_struc
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+ 	int rx_done_total = 0;
+ 
+-	mtk_handle_status_irq(eth);
++	/* the TX NAPI handles it too: the RSS rings leave it to ring 0 */
++	if (!ring->ring_no)
++		mtk_handle_status_irq(eth);
+ 
+ 	do {
+ 		int rx_done;
+@@ -3970,12 +3985,13 @@ static irqreturn_t mtk_handle_irq_rx(int
+ 	struct mtk_eth *eth = rx_napi->eth;
+ 	struct mtk_rx_ring *ring = rx_napi->rx_ring;
+ 
+-	eth->rx_events++;
+ 	if (unlikely(!(mtk_r32(eth, eth->soc->reg_map->pdma.irq_status) &
+ 		       mtk_r32(eth, eth->soc->reg_map->pdma.irq_mask) &
+ 		       MTK_RX_DONE_INT(ring->ring_no))))
+ 		return IRQ_NONE;
+ 
++	/* only an interrupt of this ring counts as an event for its DIM */
++	WRITE_ONCE(rx_napi->rx_events, rx_napi->rx_events + 1);
+ 
+ 	if (likely(napi_schedule_prep(&rx_napi->napi))) {
+ 		mtk_rx_irq_disable(eth, MTK_RX_DONE_INT(ring->ring_no));
+@@ -6200,6 +6216,7 @@ static int mtk_probe(struct platform_dev
+ 	spin_lock_init(&eth->tx_irq_lock);
+ 	spin_lock_init(&eth->rx_irq_lock);
+ 	spin_lock_init(&eth->dim_lock);
++	spin_lock_init(&eth->rx_dim_sample_lock);
+ 	eth->rx_buf_len = MTK_MAX_RX_LENGTH;
+ 
+ 	eth->rx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1083,6 +1083,12 @@ struct mtk_napi {
+ 	struct napi_struct	napi;
+ 	struct mtk_eth		*eth;
+ 	struct mtk_rx_ring	*rx_ring;
++	/* Net DIM counters of this ring, summed for the one RX DIM: each is
++	 * written only by its ring's IRQ handler or NAPI
++	 */
++	u32			rx_events;
++	u32			rx_packets;
++	u32			rx_bytes;
+ };
+ 
+ enum mkt_eth_capabilities {
+@@ -1510,11 +1516,10 @@ struct mtk_eth {
+ 	const struct mtk_soc_data	*soc;
+ 
+ 	spinlock_t			dim_lock;
++	/* one RSS ring's NAPI at a time samples them all for rx_dim */
++	spinlock_t			rx_dim_sample_lock;
+ 
+ 	u32				rx_buf_len;
+-	u32				rx_events;
+-	u32				rx_packets;
+-	u32				rx_bytes;
+ 	struct dim			rx_dim;
+ 
+ 	u32				tx_events;
