@@ -1,0 +1,94 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:20:00 +0100
+Subject: [PATCH] net/sched: sch_cake: split-gso queues a batch's segments
+ without per-segment repeats
+
+With split-gso, cake_enqueue() walks the segments of a GSO batch one at
+a time: it takes each off the list, runs cake_overhead() on it, which
+reads its shared info to find it isn't GSO, adds it to the flow's queue
+and bumps the qdisc's, the buffer's and the tin's counters.
+
+The segments come as a list that ends in NULL: put the list on the
+flow's queue whole, and add the counters once for the batch. Software
+segmentation leaves none of the segments GSO, so charge each as
+cake_overhead() charges a single packet (cake_calc_overhead()), and a
+run of segments of one size and header offset, all but a batch's last
+mostly, only once: the same lengths and offsets give the same charge
+and the same min/max lengths. avg_netoff still takes every segment.
+
+[Taken from MilkFlint's sch_cake 220adc625b54, OddBlueDog/openwrt
+ milkflint-25.12, without its pure_ack field.]
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -1969,28 +1969,57 @@ static s32 cake_enqueue(struct sk_buff *
+ 		b->max_skblen = len;
+ 
+ 	if (skb_is_gso(skb) && q->config->rate_flags & CAKE_FLAG_SPLIT_GSO) {
+-		struct sk_buff *segs, *nskb;
+ 		netdev_features_t features = netif_skb_features(skb);
+-		unsigned int slen = 0, numsegs = 0;
++		unsigned int slen = 0, numsegs = 0, truesize = 0;
++		u32 netoff = q->avg_netoff, adjusted = 0;
++		u32 seg_len, seg_off, last_len = 0, last_off = 0;
++		struct sk_buff *segs, *seg, *last = NULL;
+ 
+ 		segs = skb_gso_segment(skb, features & ~NETIF_F_GSO_MASK);
+ 		if (IS_ERR_OR_NULL(segs))
+ 			return qdisc_drop(skb, sch, to_free);
+ 
+-		skb_list_walk_safe(segs, segs, nskb) {
+-			skb_mark_not_on_list(segs);
+-			qdisc_skb_cb(segs)->pkt_len = segs->len;
+-			cobalt_set_enqueue_time(segs, now);
+-			get_cobalt_cb(segs)->adjusted_len = cake_overhead(q,
+-									  segs);
+-			flow_queue_add(flow, segs);
++		/* The segments come as a list that ends in NULL, and go onto
++		 * the flow's queue as that list. Software segmentation leaves
++		 * none of them GSO, so each is charged as cake_overhead()
++		 * charges a single packet, without reading its shared info,
++		 * and a run of segments of one size and header offset (all
++		 * but a batch's last, mostly) is charged once.
++		 */
++		for (seg = segs; seg; seg = seg->next) {
++			DEBUG_NET_WARN_ON_ONCE(skb_is_gso(seg));
++			seg_len = seg->len;
++			seg_off = skb_network_offset(seg);
++			qdisc_skb_cb(seg)->pkt_len = seg_len;
++			cobalt_set_enqueue_time(seg, now);
++			netoff = cake_ewma(netoff, seg_off << 16, 8);
++			if (!numsegs || seg_len != last_len ||
++			    seg_off != last_off) {
++				adjusted = cake_calc_overhead(q, seg_len,
++							      seg_off);
++				last_len = seg_len;
++				last_off = seg_off;
++			}
++			get_cobalt_cb(seg)->adjusted_len = adjusted;
+ 
+-			sch->q.qlen++;
+ 			numsegs++;
+-			slen += segs->len;
+-			q->buffer_used += segs->truesize;
+-			WRITE_ONCE(b->packets, b->packets + 1);
++			slen += seg_len;
++			truesize += seg->truesize;
++			last = seg;
+ 		}
++		q->avg_netoff = netoff;
++
++		/* as flow_queue_add() does for each */
++		if (!flow->head)
++			flow->head = segs;
++		else
++			flow->tail->next = segs;
++		flow->tail = last;
++		last->next = NULL;
++
++		sch->q.qlen += numsegs;
++		q->buffer_used += truesize;
++		WRITE_ONCE(b->packets, b->packets + numsegs);
+ 
+ 		/* stats */
+ 		b->bytes	    += slen;
