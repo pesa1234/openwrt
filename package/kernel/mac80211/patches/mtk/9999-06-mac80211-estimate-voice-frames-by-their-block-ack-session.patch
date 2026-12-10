@@ -1,0 +1,54 @@
+From: MilkFlint <milkflint@localhost>
+Date: Thu, 10 Dec 2026 11:35:57 +0100
+Subject: [PATCH] wifi: mac80211: estimate voice frames by their block-ack
+ session
+
+ieee80211_tx_dequeue() asks for the airtime of a station's frame as
+aggregated on every AC but voice, but
+360-mac80211-factor-out-part-of-ieee80211_calc_expected_.patch passes
+"aggregated" to ieee80211_rate_expected_tx_airtime() for every station
+frame, so the caller's flag goes nowhere. Since f67ffb60cd ("wifi: mt76:
+allow TX aggregation on the VO queue") mt76 sets up block-ack sessions on
+the voice TIDs too and mt7915 aggregates voice like the other ACs, so
+always estimating voice as unaggregated would be wrong as well: about
+49 us instead of about 5 us for 1500 bytes at HE160 MCS 11 2SS.
+
+Estimate a voice frame as aggregated when its txq has a session
+(IEEE80211_TXQ_AMPDU), and as sent alone when it hasn't: a driver that
+keeps voice out of aggregation, or a station that declined the request or
+hasn't answered it yet. Pass the caller's flag on. The other ACs are
+estimated as before.
+
+[Taken from MilkFlint (OddBlueDog/openwrt, milkflint-25.12):
+ 396-wifi-mac80211-estimate-voice-frames-as-unaggregated-again.patch for
+ airtime.c and 402-wifi-mac80211-estimate-voice-frames-by-their-block-ack-
+ session.patch for tx.c, in one patch.]
+---
+--- a/net/mac80211/airtime.c
++++ b/net/mac80211/airtime.c
+@@ -845,7 +845,7 @@ u32 ieee80211_calc_expected_tx_airtime(s
+ 		u32 duration;
+ 
+ 		duration = ieee80211_rate_expected_tx_airtime(hw, tx_rate, ri,
+-							      band, true, len);
++							      band, ampdu, len);
+ 		duration /= 1024;
+ 
+ 		return max_t(u32, duration, 4);
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -4261,7 +4261,13 @@ encap_out:
+ 	info->control.vif = vif;
+ 
+ 	if (wiphy_ext_feature_isset(local->hw.wiphy, NL80211_EXT_FEATURE_AQL)) {
+-		bool ampdu = txq->sta && txq->ac != IEEE80211_AC_VO;
++		/*
++		 * Voice goes out one frame per PPDU unless its TID has a
++		 * block-ack session, which some drivers set up for voice too.
++		 */
++		bool ampdu = txq->sta &&
++			     (txq->ac != IEEE80211_AC_VO ||
++			      test_bit(IEEE80211_TXQ_AMPDU, &txqi->flags));
+ 		u32 airtime;
+ 
+ 		airtime = ieee80211_calc_expected_tx_airtime(hw, vif, txq->sta,
