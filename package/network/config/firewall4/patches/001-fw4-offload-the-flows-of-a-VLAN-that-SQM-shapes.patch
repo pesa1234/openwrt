@@ -1,0 +1,64 @@
+Subject: [PATCH] fw4: offload the flows of a VLAN that SQM shapes
+
+With software flow offloading, the flowtable has a zone's devices
+resolved down to the ports below them: a VLAN, like a bridge, gives its
+lower devices, never itself. With nf_flow_table's sqm_compat (999-714
+of the kernel), the fast path takes the packets of a VLAN with tc
+ingress, which is where SQM shapes downloads, in at the VLAN itself: with
+SQM on a VLAN, such as an IPoE WAN on lan4.835, every flow through it
+stayed on the slow path.
+
+Add the flow_offloading_sqm option of the defaults section, off by
+default. With it, and without flow_offloading_hw, the flowtable has each
+VLAN device a zone uses as well as the devices below it.
+
+---
+ root/usr/share/ucode/fw4.uc | 21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -473,6 +473,11 @@
+ 	return [ devname, `${devname}.sta*` ];
+ }
+ 
++function device_type(devstatus, devname) {
++	return devstatus?.[devname]?.devtype ??
++		match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1];
++}
++
+ function resolve_lower_devices(devstatus, devname, use_prefix) {
+ 	let dir = fs.opendir(`/sys/class/net/${devname}`);
+ 	let devs = [];
+@@ -579,9 +584,22 @@
+ 		for (let zone in this.zones())
+ 			push(related, ...zone.related_physdevs, ...zone.related_l3devs);
+ 
+-		for (let device in uniq(related))
++		// with flow_offloading_sqm, a zone's VLAN device as well: with
++		// nf_flow_table's sqm_compat, the fast path takes the packets of
++		// a VLAN that SQM shapes in at the VLAN itself, where they meet
++		// its tc ingress, so their flows are offloaded only if the
++		// flowtable has it. Not with hardware offloading, which cannot
++		// hook a VLAN device.
++		let vlans = this.default_option("flow_offloading_sqm") &&
++			!this.default_option("flow_offloading_hw");
++
++		for (let device in uniq(related)) {
+ 			push(devices, ...resolve_lower_devices(devstatus, device, use_prefix));
+ 
++			if (vlans && device_type(devstatus, device) == 'vlan')
++				push(devices, device);
++		}
++
+ 		// devices a zone names directly, such as a bridge of a container
+ 		// runtime; a wildcard becomes a name prefix, which needs Linux 6.17
+ 		for (let zone in this.zones())
+@@ -2147,6 +2165,7 @@
+ 			disable_ipv6: [ "bool", null, UNSUPPORTED ],
+ 			flow_offloading: [ "bool", "0" ],
+ 			flow_offloading_hw: [ "bool", "0" ],
++			flow_offloading_sqm: [ "bool", "0" ],
+ 
+ 			auto_includes: [ "bool", "1" ]
+ 		});
