@@ -1,0 +1,53 @@
+# The GL-MT6000 setup that measured best on lines of 1 and 2.5 Gbit/s:
+# advanced_setup's packet steering (mode 2) in place of the generic one,
+# software flow offloading that keeps SQM in the path, and cake_mq for
+# SQM. Hardware offloading stays off, as it skips SQM.
+#
+# Only on a first boot without settings. The advanced config is not there
+# yet then, as luci-app-advanced's 80_advanced makes it, so an upgrade
+# that keeps the settings, or an image whose files/ bring their own, is
+# left as it is. Neither is an option that is already set.
+
+. /lib/functions.sh
+
+case "$(board_name)" in
+glinet,gl-mt6000) ;;
+*) exit 0 ;;
+esac
+
+[ -e /etc/config/advanced ] && exit 0
+
+touch /etc/config/advanced
+uci -q get advanced.@advanced_packet_steering[0] >/dev/null ||
+	uci -q add advanced advanced_packet_steering >/dev/null
+
+# Mode 2 runs only with the generic packet steering off: turn that off
+# when it is not set, but leave it on where it was set so.
+steering="$(uci -q get network.globals.packet_steering)"
+if [ -z "$steering" ]; then
+	uci -q get network.globals >/dev/null ||
+		uci set network.globals=globals
+	uci set network.globals.packet_steering=0
+	uci commit network
+	steering=0
+fi
+[ "$steering" = 0 ] &&
+	uci set advanced.@advanced_packet_steering[0].advanced_packet_steering_enable=2
+uci commit advanced
+
+if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ] &&
+   [ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" != 1 ]; then
+	uci set firewall.@defaults[0].flow_offloading=1
+	uci set firewall.@defaults[0].flow_offloading_sqm=1
+	uci commit firewall
+fi
+
+# The WAN queue sqm-scripts ships, off until the line's rates are set.
+if [ "$(uci -q get sqm.eth1.interface)" = eth1 ] &&
+   [ "$(uci -q get sqm.eth1.qdisc)" = cake ] &&
+   [ "$(uci -q get sqm.eth1.use_mq)" != 1 ]; then
+	uci set sqm.eth1.use_mq=1
+	uci commit sqm
+fi
+
+exit 0
