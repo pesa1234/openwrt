@@ -21,6 +21,36 @@ vpn_dev()
 		[ -e "/sys/class/net/$1/tun_flags" ]
 }
 
+eth_opt()
+{
+	uci -q get "advanced.@advanced_packet_steering[0].$1"
+}
+
+# Ring 0 out of the RSS table (rss_ring0 0): what RSS spreads goes to rings
+# 1-3 (CPU1-3), and ring 0 (CPU0) keeps only the side RSS doesn't spread.
+# The frame engine has one table for both MACs; its driver puts all four
+# rings back in it when it starts its DMA again (after a reset), so the
+# packet steering hook (rps_apply) sets it again.
+rss_table_setup()
+{
+	local dev=eth1 want=1 cur=0
+
+	command -v ethtool >/dev/null || return 0
+	[ -d /sys/class/net/$dev ] || dev=eth0
+	ethtool -x $dev 2>/dev/null | grep -q 'with 4 RX ring' || return 0
+
+	[ "$(eth_opt rss_ring0)" = 0 ] && want=0
+	ethtool -x $dev 2>/dev/null | awk '
+		/^ +[0-9]+: / { for (i = 2; i <= NF; i++) if ($i == "0") f = 1 }
+		END { exit !f }' && cur=1
+	[ "$cur" = "$want" ] && return 0
+
+	if [ "$want" = 0 ]; then
+		ethtool -X $dev weight 0 1 1 1
+	else
+		ethtool -X $dev equal 4
+	fi && logger -t advanced_setup "RSS table: ring 0 $([ "$want" = 1 ] && echo in || echo out)"
+}
 
 smp_mt76() {
 OPTIMIZED_FOR="$1"
@@ -752,6 +782,7 @@ rps_quiet()
 rps_apply()
 {
 	[ -f "$STARTUP_MARKER" ] || return 0
+	rss_table_setup
 	rps_quiet
 	smp_mt76 "" 1
 }
@@ -1075,6 +1106,7 @@ advanced_runtime_setup()
 	usb_setup
 	hw_atf_setup
 	sqm_flow_offloading_setup
+	eth_rx_setup
 }
 
 enable_HQoS()
@@ -1115,6 +1147,12 @@ cake_mq_setup()
 
 	echo "$value" > "$CAKE_SYNC_TIME_PATH"
 	logger -t advanced_setup "cake_mq sync_time set to $(cat "$CAKE_SYNC_TIME_PATH" 2>/dev/null)"
+}
+
+# The RSS table, from rss_ring0: 1 (default), or 0: ring 0 out of it.
+eth_rx_setup()
+{
+	rss_table_setup
 }
 
 # Write Y or N to a bool module parameter, when the kernel has it, and log
@@ -1226,6 +1264,7 @@ advanced_early_setup() {
 	usb_setup
 	hw_atf_setup
 	sqm_flow_offloading_setup
+	eth_rx_setup
 }
 
 run_deferred() {
