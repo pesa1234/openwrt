@@ -1,29 +1,116 @@
+Subject: [PATCH] net: ethernet: mtk_eth_soc: hash the flows of a non-DSA
+ GMAC over TX queues of its own
+
+A GMAC without a DSA switch sends everything on QDMA queue mac->id, so
+cake_mq and the other multiqueue qdiscs on it get a single queue. Spread
+its flows instead: by the recorded RX ring when the device has several,
+otherwise by flow hash, as skb_tx_hash() does.
+
+The flows must stay off the queues of the DSA user ports. Each of those
+carries its port's link speed as a hardware rate limit, so a WAN flow
+hashed onto the queue of a LAN port linked at 100 Mbps was held to
+100 Mbps. Nor should two GMACs share a queue, as one would wait behind
+the other's backlog. Hand the queues past the last DSA range out
+evenly to the conduits without DSA, in mtk_update_dsa_queue_map(), which
+now also runs at probe, and hash each one only over its own range. A
+conduit left with fewer than two queues keeps queue mac->id.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1562,6 +1562,8 @@ struct mtk_mac {
+ 	struct notifier_block		device_notifier;
+ 	u8				dsa_queue_base;
+ 	u8				dsa_port_rank[MTK_DSA_USER_PORT_MAX];
++	u8				txq_base;
++	u8				txq_count;
+ };
+ 
+ /* the struct describing the SoC. these are declared in the soc_xyz.c files */
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
-@@ -5578,6 +5578,43 @@ static int mtk_set_rxfh(struct net_devic
+@@ -4047,6 +4047,13 @@ static bool mtk_uses_dsa(struct net_devi
+  * translates dp->index (which may be non-contiguous and may collide
+  * across switches) into that rank.
+  *
++ * The queues past the last DSA range are then split evenly between the
++ * conduits that do not use DSA, for their flow hash.  A DSA port's queue
++ * gets that port's link speed as its rate limit, and a queue shared with
++ * another GMAC blocks behind that GMAC's backlog, so a conduit without
++ * DSA must use neither.  Without at least two queues of its own it keeps
++ * the queue of its GMAC.
++ *
+  * Call this on DSA topology changes.  Idempotent.
+  */
+ static void mtk_update_dsa_queue_map(struct mtk_eth *eth)
+@@ -4055,6 +4062,7 @@ static void mtk_update_dsa_queue_map(str
+ 	struct dsa_switch *ds;
+ 	struct mtk_mac *mac;
+ 	struct dsa_port *dp;
++	unsigned int nr = 0, per = 0;
+ 	u8 base = MTK_MAX_DEVS;
+ 	u8 rank;
+ 	int i;
+@@ -4079,6 +4087,29 @@ static void mtk_update_dsa_queue_map(str
+ 		}
+ 		base += rank;
+ 	}
++
++	for (i = 0; i < MTK_MAX_DEVS; i++)
++		if (eth->netdev[i] && !netdev_uses_dsa(eth->netdev[i]))
++			nr++;
++
++	if (nr && base < eth->soc->num_tx_queues)
++		per = (eth->soc->num_tx_queues - base) / nr;
++
++	for (i = 0; i < MTK_MAX_DEVS; i++) {
++		conduit = eth->netdev[i];
++		if (!conduit || netdev_uses_dsa(conduit))
++			continue;
++
++		mac = netdev_priv(conduit);
++		if (per > 1) {
++			WRITE_ONCE(mac->txq_base, base);
++			WRITE_ONCE(mac->txq_count, per);
++			base += per;
++		} else {
++			WRITE_ONCE(mac->txq_base, mac->id);
++			WRITE_ONCE(mac->txq_count, 1);
++		}
++	}
+ }
+ 
+ static int mtk_device_event(struct notifier_block *n, unsigned long event, void *ptr)
+@@ -5578,6 +5609,49 @@ static int mtk_set_rxfh(struct net_devic
  	return 0;
  }
  
 +static u16 mtk_tx_hash(struct net_device *dev, struct sk_buff *skb,
 +		       struct net_device *sb_dev)
 +{
-+	u32 hash;
-+	u16 qoffset = 0;
++	struct mtk_mac *mac = netdev_priv(dev);
 +	u16 rcount = READ_ONCE(dev->real_num_rx_queues);
-+	u16 qcount = dev->real_num_tx_queues;
++	u16 qoffset = READ_ONCE(mac->txq_base);
++	u16 qcount = READ_ONCE(mac->txq_count);
++	u32 hash;
 +
 +	sb_dev = sb_dev ? : dev;
 +
 +	if (dev->num_tc) {
 +		u8 tc = netdev_get_prio_tc_map(dev, skb->priority);
 +
-+		qoffset = sb_dev->tc_to_txq[tc].offset;
-+		qcount = sb_dev->tc_to_txq[tc].count;
-+		if (unlikely(!qcount)) {
-+			qoffset = 0;
-+			qcount = dev->real_num_tx_queues;
++		if (sb_dev->tc_to_txq[tc].count) {
++			qoffset = sb_dev->tc_to_txq[tc].offset;
++			qcount = sb_dev->tc_to_txq[tc].count;
 +		}
 +	}
++
++	/* The base and the count are read apart: past a queue map update
++	 * they may not match, or the device may have fewer queues.
++	 */
++	if (unlikely(!qcount ||
++		     qoffset + qcount > dev->real_num_tx_queues))
++		return mac->id;
 +
 +	/* On single-RX-queue devices the recorded rx queue is usually 0 for
 +	 * almost all forwarded traffic, which collapses most packets onto one
@@ -44,7 +131,7 @@
  static u16 mtk_select_queue(struct net_device *dev, struct sk_buff *skb,
  			    struct net_device *sb_dev)
  {
-@@ -5590,6 +5627,8 @@ static u16 mtk_select_queue(struct net_d
+@@ -5590,6 +5664,8 @@ static u16 mtk_select_queue(struct net_d
  		if (dp_idx < MTK_DSA_USER_PORT_MAX)
  			queue = mac->dsa_queue_base +
  				mac->dsa_port_rank[dp_idx];
@@ -53,3 +140,22 @@
  	} else {
  		queue = mac->id;
  	}
+@@ -5758,6 +5834,8 @@ static int mtk_add_mac(struct mtk_eth *e
+ 	mac->dsa_queue_base = MTK_MAX_DEVS;
+ 	for (i = 0; i < MTK_DSA_USER_PORT_MAX; i++)
+ 		mac->dsa_port_rank[i] = i;
++	mac->txq_base = id;
++	mac->txq_count = 1;
+ 
+ 	memset(mac->hwlro_ip, 0, sizeof(mac->hwlro_ip));
+ 	mac->hwlro_ip_cnt = 0;
+@@ -6241,6 +6319,9 @@ static int mtk_probe(struct platform_dev
+ 		}
+ 	}
+ 
++	/* No conduit uses DSA yet: share the TX queues between them all */
++	mtk_update_dsa_queue_map(eth);
++
+ 	/* check if all MAC address providers are available and return
+ 	 * -EPROBE_DEFER in case at least one of them is not ready
+ 	 */
