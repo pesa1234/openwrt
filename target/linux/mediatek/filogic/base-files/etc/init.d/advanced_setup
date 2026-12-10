@@ -380,6 +380,13 @@ gl_mt6000()
 						uci get network.$devsec.ifname 2>/dev/null
 					done)
 
+					# netifd makes a VLAN such as eth1.835 without a
+					# device section: the port is what comes before
+					# the dot.
+					if [ -z "$base_if" ] && [ -d "/sys/class/net/${dev%%.*}" ]; then
+						base_if="${dev%%.*}"
+					fi
+
 					if [ -n "$base_if" ]; then
 						WAN_IF_LIST="$WAN_IF_LIST $base_if"
 					fi
