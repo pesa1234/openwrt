@@ -1,0 +1,31 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 11:34:15 +0100
+Subject: [PATCH] net: ethernet: mtk_eth_soc: clear the RSS rings' mode before
+ setting PSE
+
+mtk_rss_init() puts the RSS rings (1-3) in PSE mode by ORing
+MTK_RING_PSE_MODE (1 << 6) into MTK_LRO_CTRL_DW2_CFG, where the mode is a
+two-bit field (MTK_RING_AUTO_LERAN_MODE, 3 << 6). If the field comes up
+as auto-learn (3), as reported on the MT7986, ORing 1 into it leaves it
+there. Clear the field first, so the rings get the PSE mode the RSS
+setup asks for.
+
+[Taken from MilkFlint's 990-06 (OddBlueDog/openwrt, milkflint-25.12),
+ only its ring mode part: the CDMP special tag is left as it is.]
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -3640,9 +3640,12 @@ static int mtk_rss_init(struct mtk_eth *
+ 		rss_params->indirection_table[i] = i % eth->soc->rss_num;
+ 
+ 	if (RX_DESC_OFS(eth, 1) == sizeof(struct mtk_rx_dma)) {
+-		/* Set RSS rings to PSE modes */
++		/* Set RSS rings to PSE modes: the two-bit mode field may come
++		 * up as auto-learn (3), which ORing PSE (1) into would keep
++		 */
+ 		for (i = 1; i <= MTK_HW_LRO_RING_NUM; i++) {
+ 			val = mtk_r32(eth, MTK_LRO_CTRL_DW2_CFG(i));
++			val &= ~MTK_RING_AUTO_LERAN_MODE;
+ 			val |= MTK_RING_PSE_MODE;
+ 			mtk_w32(eth, val, MTK_LRO_CTRL_DW2_CFG(i));
+ 		}
