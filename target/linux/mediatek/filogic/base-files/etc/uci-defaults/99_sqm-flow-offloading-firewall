@@ -1,0 +1,18 @@
+# SQM with software flow offloading moved from the advanced config's
+# sqm_flow_offloading, sqm_flow_offloading_downloads and ifb_direct_xmit
+# to the firewall's flow_offloading_sqm ("Software flow offloading with
+# SQM"), which fw4 reads as well.
+
+if [ "$(uci -q get advanced.@defaults[0].sqm_flow_offloading)" = 1 ] &&
+   [ "$(uci -q get firewall.@defaults[0].flow_offloading)" = 1 ] &&
+   [ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" != 1 ]; then
+	uci set firewall.@defaults[0].flow_offloading_sqm=1
+	uci commit firewall
+fi
+
+for option in sqm_flow_offloading sqm_flow_offloading_downloads ifb_direct_xmit; do
+	uci -q delete advanced.@defaults[0].$option
+done
+uci -q commit advanced
+
+exit 0

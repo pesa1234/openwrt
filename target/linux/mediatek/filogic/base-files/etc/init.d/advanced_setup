@@ -1074,6 +1074,7 @@ advanced_runtime_setup()
 
 	usb_setup
 	hw_atf_setup
+	sqm_flow_offloading_setup
 }
 
 enable_HQoS()
@@ -1116,6 +1117,50 @@ cake_mq_setup()
 	logger -t advanced_setup "cake_mq sync_time set to $(cat "$CAKE_SYNC_TIME_PATH" 2>/dev/null)"
 }
 
+# Write Y or N to a bool module parameter, when the kernel has it, and log
+# a change.
+set_bool_param()
+{
+	local param="$1" state="$2" what="$3"
+
+	[ -w "$param" ] || return 0
+	[ "$(cat "$param")" = "$state" ] && return 0
+
+	echo "$state" > "$param"
+	logger -t advanced_setup "$what: $([ "$state" = Y ] && echo on || echo off)"
+}
+
+# SQM with software flow offloading (kernel hacks 999-714 to 999-717), on
+# with the firewall's "Software flow offloading with SQM": flow_offloading
+# and flow_offloading_sqm, without flow_offloading_hw. fw4 then adds a
+# zone's VLAN device to the flowtable too.
+# - nf_flow_table's sqm_compat: offloaded downloads of a PPPoE or VLAN WAN
+#   keep their ingress shaping, and offloaded IPv4 uploads keep their
+#   conntrack entry for CAKE's nat option
+# - ifb's nf_ingress: the flowtable offloads the downloads after the IFB
+#   has shaped them
+# - ifb's direct_xmit: the IFB hands the shaped downloads back from the
+#   qdisc's dequeue instead of from a tasklet, under a qdisc without bypass
+#   (CAKE, HTB)
+# All act on the next packet of every flow: no firewall or SQM restart
+# needed.
+sqm_flow_offloading_setup()
+{
+	local state=N
+
+	[ "$(uci -q get firewall.@defaults[0].flow_offloading)" = 1 ] &&
+	[ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" != 1 ] &&
+	[ "$(uci -q get firewall.@defaults[0].flow_offloading_sqm)" = 1 ] &&
+		state=Y
+
+	set_bool_param /sys/module/nf_flow_table/parameters/sqm_compat "$state" \
+		"SQM with software flow offloading"
+	set_bool_param /sys/module/ifb/parameters/nf_ingress "$state" \
+		"Software flow offloading of the shaped downloads"
+	set_bool_param /sys/module/ifb/parameters/direct_xmit "$state" \
+		"IFB hand-back from the qdisc's dequeue"
+}
+
 usb_setup()
 {
 	usb2=$(uci get advanced.@defaults[0].usb_2 2>/dev/null || echo "x")
@@ -1153,6 +1198,8 @@ usb_setup()
 
 service_triggers() {
     procd_add_reload_trigger advanced network
+    procd_add_config_trigger "config.change" "firewall" \
+	/etc/init.d/advanced_setup reload sfo
 }
 
 get_startup_delay() {
@@ -1178,6 +1225,7 @@ advanced_early_setup() {
 	sync_mt7915e_module_options >/dev/null
 	usb_setup
 	hw_atf_setup
+	sqm_flow_offloading_setup
 }
 
 run_deferred() {
@@ -1229,6 +1277,10 @@ reload_service() {
 		cake)
 			logger -t advanced_setup "advanced_setup cake"
 			cake_mq_setup "$2"
+			;;
+		sfo)
+			logger -t advanced_setup "advanced_setup sfo"
+			sqm_flow_offloading_setup
 			;;
         *)
 			logger -t advanced_setup "advanced_setup generic"
