@@ -6,6 +6,7 @@ STARTUP_MARKER=/tmp/smp_affinity_started
 DEFAULT_STARTUP_DELAY=30
 
 extra_command "runtime_atf" "Show runtime ATF/WATF state"
+extra_command "runtime_aql" "Show the Wi-Fi AQL limits of every radio"
 extra_command "run_deferred" "Run the deferred boot-time setup"
 extra_command "rps_apply" "Set RPS again for every network device"
 extra_command "rps_dev" "Set RPS for a network device created after the setup"
@@ -1101,6 +1102,70 @@ runtime_atf()
 	printf '\n'
 }
 
+# Wi-Fi AQL (Airtime Queue Limits): how much airtime mac80211 lets each
+# station have queued in the driver and the firmware, per access category.
+# A station may always have the low limit queued, and the high one while
+# the radio has less than the threshold queued in all. Less queued there
+# means a download to a Wi-Fi client waits less behind its own traffic,
+# for some of its throughput; what a client sends is queued in the client.
+# From the advanced config's wifi_aql preset, on every radio, through
+# mac80211's debugfs, which also moves the stations already there: no
+# Wi-Fi restart needed. Presets, in us (low/high, threshold):
+# - kernel: 5000/12000, 24000, mac80211's own
+# - best: 2500/5000, 6000, the default
+# - low: 1500/4000, 8000
+# - lowest: 1000/2500, 5000
+WIFI_AQL_DEFAULT=best
+
+wifi_aql_values()
+{
+	case "$1" in
+		kernel) echo "5000 12000 24000" ;;
+		best) echo "2500 5000 6000" ;;
+		low) echo "1500 4000 8000" ;;
+		lowest) echo "1000 2500 5000" ;;
+		*) wifi_aql_values "$WIFI_AQL_DEFAULT" ;;
+	esac
+}
+
+wifi_aql_setup()
+{
+	local preset low high thr dir ac cur
+
+	preset=$(uci -q get advanced.@defaults[0].wifi_aql)
+	set -- $(wifi_aql_values "$preset")
+	low=$1 high=$2 thr=$3
+
+	for dir in /sys/kernel/debug/ieee80211/phy*; do
+		[ -w "$dir/aql_txq_limit" ] && [ -w "$dir/aql_threshold" ] || continue
+
+		cur="$(awk '/^(VO|VI|BE|BK)\t/ { print $2, $3 }' "$dir/aql_txq_limit" | sort -u) $(cat "$dir/aql_threshold")"
+		[ "$cur" = "$low $high $thr" ] && continue
+
+		for ac in 0 1 2 3; do
+			echo "$ac $low $high" > "$dir/aql_txq_limit"
+		done
+		echo "$thr" > "$dir/aql_threshold"
+		logger -t advanced_setup "Wi-Fi AQL ${dir##*/}: $low/$high us, threshold $thr us"
+	done
+}
+
+runtime_aql()
+{
+	local dir found=0
+
+	for dir in /sys/kernel/debug/ieee80211/phy*; do
+		[ -r "$dir/aql_txq_limit" ] || continue
+		found=1
+		printf '%s: %s, threshold %s us\n' "${dir##*/}" \
+			"$(awk 'NF == 3 { printf "%s%s %s/%s", sep, $1, $2, $3; sep = ", " }
+				NF == 2 { printf "%s%s %s", sep, $1, $2 }' "$dir/aql_txq_limit") us" \
+			"$(cat "$dir/aql_threshold" 2>/dev/null)"
+	done
+
+	[ "$found" -eq 1 ] || echo "No radio with AQL limits in debugfs"
+}
+
 advanced_runtime_setup()
 {
 	smp_mt76
@@ -1112,6 +1177,7 @@ advanced_runtime_setup()
 
 	usb_setup
 	hw_atf_setup
+	wifi_aql_setup
 	sqm_flow_offloading_setup
 	eth_rx_setup
 }
@@ -1270,6 +1336,7 @@ advanced_early_setup() {
 	sync_mt7915e_module_options >/dev/null
 	usb_setup
 	hw_atf_setup
+	wifi_aql_setup
 	sqm_flow_offloading_setup
 	eth_rx_setup
 }
@@ -1327,6 +1394,10 @@ reload_service() {
 		sfo)
 			logger -t advanced_setup "advanced_setup sfo"
 			sqm_flow_offloading_setup
+			;;
+		aql)
+			logger -t advanced_setup "advanced_setup aql"
+			wifi_aql_setup
 			;;
         *)
 			logger -t advanced_setup "advanced_setup generic"
