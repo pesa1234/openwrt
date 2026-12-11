@@ -23,7 +23,7 @@ used; other drivers keep the generic mode.
 ---
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -3538,6 +3538,15 @@ static int hostapd_config_fill(struct ho
+@@ -3589,6 +3589,15 @@ static int hostapd_config_fill(struct hostapd_config *conf,
  		conf->acs_exclude_6ghz_non_psc = atoi(pos);
  	} else if (os_strcmp(buf, "enable_background_radar") == 0) {
  		conf->enable_background_radar = atoi(pos);
@@ -41,7 +41,7 @@ used; other drivers keep the generic mode.
  
 --- a/src/ap/ap_config.h
 +++ b/src/ap/ap_config.h
-@@ -1181,6 +1181,9 @@ struct hostapd_config {
+@@ -1195,6 +1195,9 @@ struct hostapd_config {
  	bool hw_mode_set;
  	int acs_exclude_6ghz_non_psc;
  	int enable_background_radar;
@@ -61,7 +61,7 @@ used; other drivers keep the generic mode.
  #include "common/ieee802_11_defs.h"
  #include "common/hw_features_common.h"
  #include "common/wpa_ctrl.h"
-@@ -37,8 +38,19 @@ dfs_downgrade_bandwidth(struct hostapd_i
+@@ -38,8 +39,19 @@ dfs_downgrade_bandwidth(struct hostapd_iface *iface, int *secondary_channel,
  
  static bool dfs_use_radar_background(struct hostapd_iface *iface)
  {
@@ -82,7 +82,7 @@ used; other drivers keep the generic mode.
  }
  
  
-@@ -317,6 +329,112 @@ static int dfs_find_channel(struct hosta
+@@ -318,6 +330,112 @@ static int dfs_find_channel(struct hostapd_iface *iface,
  }
  
  
@@ -195,7 +195,7 @@ used; other drivers keep the generic mode.
  static void dfs_adjust_center_freq(struct hostapd_iface *iface,
  				   struct hostapd_channel_data *chan,
  				   int secondary_channel,
-@@ -1042,24 +1160,28 @@ static int hostapd_dfs_request_channel_s
+@@ -1062,24 +1180,28 @@ static int hostapd_dfs_request_channel_switch(struct hostapd_iface *iface,
  					      int channel, int freq,
  					      int secondary_channel,
  					      u8 current_vht_oper_chwidth,
@@ -226,9 +226,9 @@ used; other drivers keep the generic mode.
  	hostapd_set_oper_chwidth(iface->conf, current_vht_oper_chwidth);
  	if (ieee80211_freq_to_channel_ext(freq, secondary_channel,
  					  new_vht_oper_chwidth, &op_class,
-@@ -1073,6 +1195,14 @@ static int hostapd_dfs_request_channel_s
+@@ -1093,6 +1215,14 @@ static int hostapd_dfs_request_channel_switch(struct hostapd_iface *iface,
  	os_memset(&csa_settings, 0, sizeof(csa_settings));
- 	csa_settings.cs_count = 5;
+ 	csa_settings.cs_count = dfs_csa_count(iface);
  	csa_settings.block_tx = 1;
 +	/* No radar was seen on the non-DFS AP when entering the cleared block. */
 +	if (dfs_use_staged_zwdfs(iface) &&
@@ -241,7 +241,7 @@ used; other drivers keep the generic mode.
  	csa_settings.link_id = -1;
  #ifdef CONFIG_IEEE80211BE
  	if (iface->bss[0]->conf->mld_ap)
-@@ -1108,6 +1238,10 @@ static int hostapd_dfs_request_channel_s
+@@ -1128,6 +1258,10 @@ static int hostapd_dfs_request_channel_switch(struct hostapd_iface *iface,
  	if (err) {
  		wpa_printf(MSG_ERROR,
  			   "DFS failed to calculate CSA freq params");
@@ -252,7 +252,7 @@ used; other drivers keep the generic mode.
  		hostapd_disable_iface(iface);
  		return err;
  	}
-@@ -1119,6 +1253,13 @@ static int hostapd_dfs_request_channel_s
+@@ -1139,6 +1273,13 @@ static int hostapd_dfs_request_channel_switch(struct hostapd_iface *iface,
  	}
  
  	if (num_err == iface->num_bss) {
@@ -266,7 +266,7 @@ used; other drivers keep the generic mode.
  		wpa_printf(MSG_WARNING,
  			   "DFS failed to schedule CSA (%d) - trying fallback",
  			   err);
-@@ -1227,8 +1368,9 @@ hostapd_is_freq_in_current_hw_info(struc
+@@ -1247,8 +1388,9 @@ hostapd_is_freq_in_current_hw_info(struct hostapd_iface *iface, int freq)
  static bool
  hostapd_dfs_is_background_event(struct hostapd_iface *iface, int freq)
  {
@@ -278,7 +278,7 @@ used; other drivers keep the generic mode.
  		iface->radar_background.freq == freq;
  }
  
-@@ -1237,12 +1379,60 @@ static int
+@@ -1257,12 +1399,60 @@ static int
  hostapd_dfs_start_channel_switch_background(struct hostapd_iface *iface)
  {
  	u8 current_vht_oper_chwidth = hostapd_get_oper_chwidth(iface->conf);
@@ -339,7 +339,7 @@ used; other drivers keep the generic mode.
  						 iface->radar_background.centr_freq_seg0_idx,
  						 iface->radar_background.centr_freq_seg1_idx);
  
-@@ -1311,6 +1501,10 @@ int hostapd_dfs_complete_cac(struct host
+@@ -1331,6 +1521,10 @@ int hostapd_dfs_complete_cac(struct hostapd_iface *iface, int success, int freq,
  					return 0;
  
  				iface->radar_background.temp_ch = 0;
@@ -350,7 +350,7 @@ used; other drivers keep the generic mode.
  				return hostapd_dfs_start_channel_switch_background(iface);
  			}
  
-@@ -1341,7 +1535,22 @@ int hostapd_dfs_complete_cac(struct host
+@@ -1361,7 +1555,22 @@ int hostapd_dfs_complete_cac(struct hostapd_iface *iface, int success, int freq,
  		}
  	} else if (hostapd_dfs_is_background_event(iface, freq)) {
  		iface->radar_background.cac_started = 0;
@@ -373,8 +373,8 @@ used; other drivers keep the generic mode.
 +		}
  	}
  
- 	iface->radar_detected = false;
-@@ -1475,6 +1684,15 @@ static int
+ 	/* The switch ends with the channel switch event of the driver. The
+@@ -1501,6 +1710,15 @@ static int
  hostapd_dfs_background_start_channel_switch(struct hostapd_iface *iface,
  					    int freq)
  {
@@ -390,7 +390,7 @@ used; other drivers keep the generic mode.
  	if (!dfs_use_radar_background(iface))
  		return -1; /* Background radar chain not supported. */
  
-@@ -1539,6 +1757,18 @@ static int hostapd_dfs_start_channel_swi
+@@ -1565,6 +1783,18 @@ static int hostapd_dfs_start_channel_switch(struct hostapd_iface *iface)
  	if (iface->cac_started)
  		return hostapd_dfs_start_channel_switch_cac(iface);
  
@@ -409,7 +409,7 @@ used; other drivers keep the generic mode.
  	/*
  	 * Allow selection of DFS channel in ETSI to comply with
  	 * uniform spreading.
-@@ -1592,6 +1822,7 @@ static int hostapd_dfs_start_channel_swi
+@@ -1618,6 +1848,7 @@ static int hostapd_dfs_start_channel_switch(struct hostapd_iface *iface)
  						  channel->freq,
  						  secondary_channel,
  						  current_vht_oper_chwidth,
@@ -417,7 +417,7 @@ used; other drivers keep the generic mode.
  						  oper_centr_freq_seg0_idx,
  						  oper_centr_freq_seg1_idx);
  }
-@@ -1671,6 +1902,9 @@ int hostapd_dfs_nop_finished(struct host
+@@ -1822,6 +2053,9 @@ int hostapd_dfs_nop_finished(struct hostapd_iface *iface, int freq,
  	set_dfs_state(iface, freq, ht_enabled, chan_offset, chan_width,
  		      cf1, cf2, HOSTAPD_CHAN_DFS_USABLE);
  
@@ -427,10 +427,10 @@ used; other drivers keep the generic mode.
  	if (iface->state == HAPD_IFACE_DFS && !iface->cac_started) {
  		/* Handle cases where all channels were initially unavailable */
  		hostapd_handle_dfs(iface);
-@@ -1753,6 +1987,10 @@ int hostapd_dfs_start_cac(struct hostapd
+@@ -1914,6 +2148,10 @@ int hostapd_dfs_start_cac(struct hostapd_data *hapd, int freq,
  	}
  	/* TODO: How to check CAC time for ETSI weather channels? */
- 	iface->dfs_cac_ms = 60000;
+ 	iface->dfs_cac_ms = csa_cac_ms > 0 ? csa_cac_ms : 60000;
 +	if (dfs_use_staged_zwdfs(iface) &&
 +	    iface->dfs_domain == HOSTAPD_DFS_REGION_ETSI &&
 +	    (hostapd_dfs_is_background_event(iface, freq) || offchannel_cac))
@@ -451,7 +451,7 @@ used; other drivers keep the generic mode.
  			     int ht_enabled, int chan_offset, int chan_width,
 --- a/src/ap/drv_callbacks.c
 +++ b/src/ap/drv_callbacks.c
-@@ -1488,6 +1488,9 @@ event:
+@@ -1493,6 +1493,9 @@ event:
  		hostapd_enable_iface(hapd->iface);
  	}
  
@@ -463,7 +463,7 @@ used; other drivers keep the generic mode.
  
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
-@@ -4970,6 +4970,7 @@ dfs_offload:
+@@ -5122,6 +5122,7 @@ dfs_offload:
  	if (iface->interfaces && iface->interfaces->count > 1)
  		ieee802_11_update_beacons(iface);
  
@@ -471,7 +471,7 @@ used; other drivers keep the generic mode.
  	return 0;
  
  fail:
-@@ -5210,6 +5211,7 @@ void hostapd_interface_deinit(struct hos
+@@ -5362,6 +5363,7 @@ void hostapd_interface_deinit(struct hostapd_iface *iface)
  
  	hostapd_afc_stop(iface);
  	eloop_cancel_timeout(channel_list_update_timeout, iface, NULL);

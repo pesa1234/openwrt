@@ -14,7 +14,7 @@ channel state without marking radar on the operating AP.
 diff --git a/src/ap/dfs.c b/src/ap/dfs.c
 --- a/src/ap/dfs.c
 +++ b/src/ap/dfs.c
-@@ -1610,11 +1610,11 @@ int hostapd_dfs_radar_detected(struct hostapd_iface *iface, int freq,
+@@ -1763,11 +1763,11 @@ int hostapd_dfs_radar_detected(struct hostapd_iface *iface, int freq,
  
  	hostapd_ubus_notify_radar_detected(iface, freq, chan_width, cf1, cf2);
  
@@ -29,7 +29,7 @@ diff --git a/src/ap/dfs.c b/src/ap/dfs.c
  
  	if (!iface->conf->ieee80211h)
  		return 0;
-@@ -1631,6 +1631,8 @@ int hostapd_dfs_radar_detected(struct hostapd_iface *iface, int freq,
+@@ -1787,6 +1787,8 @@ int hostapd_dfs_radar_detected(struct hostapd_iface *iface, int freq,
  			return 0;
  	}
  
@@ -38,15 +38,15 @@ diff --git a/src/ap/dfs.c b/src/ap/dfs.c
  	if (hostapd_dfs_background_start_channel_switch(iface, freq)) {
  		/* Radar detected while operating, switch the channel. */
  		return hostapd_dfs_start_channel_switch(iface);
-@@ -1709,6 +1711,7 @@ int hostapd_dfs_start_cac(struct hostapd_data *hapd, int freq,
- 			  int cf1, int cf2)
+@@ -1867,6 +1869,7 @@ int hostapd_dfs_start_cac(struct hostapd_data *hapd, int freq,
  {
  	struct hostapd_iface *iface = hapd->iface;
+ 	int csa_cac_ms = 0;
 +	bool offchannel_cac;
  
  	if (!hostapd_is_freq_in_current_hw_info(iface, freq)) {
  		wpa_msg(iface->bss[0]->msg_ctx, MSG_INFO, DFS_EVENT_CAC_START
-@@ -1717,9 +1720,18 @@ int hostapd_dfs_start_cac(struct hostapd_data *hapd, int freq,
+@@ -1875,6 +1878,15 @@ int hostapd_dfs_start_cac(struct hostapd_data *hapd, int freq,
  		return 0;
  	}
  
@@ -61,12 +61,18 @@ diff --git a/src/ap/dfs.c b/src/ap/dfs.c
 +
  	if (hostapd_dfs_is_background_event(iface, freq)) {
  		iface->radar_background.cac_started = 1;
+ 	} else if (iface->state == HAPD_IFACE_ENABLED &&
+@@ -1886,7 +1898,7 @@ int hostapd_dfs_start_cac(struct hostapd_data *hapd, int freq,
+ 		csa_cac_ms = dfs_freq_params_cac_ms(
+ 			iface, &iface->bss[0]->cs_freq_params);
+ 		hostapd_dfs_csa_cac_sta_remove(iface);
 -	} else {
 +	} else if (!offchannel_cac) {
  		/* This is called when the driver indicates that an offloaded
  		 * DFS has started CAC. radar_detected might be set for previous
  		 * DFS channel. Clear it for this new CAC process. */
-@@ -1740,6 +1752,7 @@ int hostapd_dfs_start_cac(struct hostapd_data *hapd, int freq,
+@@ -1907,7 +1919,8 @@ int hostapd_dfs_start_cac(struct hostapd_data *hapd, int freq,
+ 		"seg1=%d cac_time=%ds%s",
  		freq, (freq - 5000) / 5, chan_offset, chan_width, cf1, cf2,
  		iface->dfs_cac_ms / 1000,
 -		hostapd_dfs_is_background_event(iface, freq) ?
