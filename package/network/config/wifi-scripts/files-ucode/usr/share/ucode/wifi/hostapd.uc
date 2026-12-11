@@ -153,16 +153,22 @@ function integer_or_default(value, minimum, maximum, fallback) {
 
 function device_edcca_append() {
 	let edcca = libuci.cursor().get_all('advanced', '@edcca[0]') ?? {};
-	let threshold = [
-		integer_or_default(edcca.thres_0, -126, 0, -60),
-		integer_or_default(edcca.thres_1, -126, 0, -62),
-		integer_or_default(edcca.thres_2, -126, 0, -59),
-		integer_or_default(edcca.thres_3, -126, 0, -54),
-	];
+	/* Without a profile of luci-app-advanced the firmware keeps its own
+	 * thresholds and hostapd its compensation (-6), as MediaTek ships
+	 * them. "default" was the name of these values before "auto".
+	 */
+	let chosen = !(edcca.profile in [ 'auto', 'default' ]);
 
 	append('edcca_enable', integer_or_default(edcca.edcca_enable, 0, 1, 1));
-	append('edcca_compensation', integer_or_default(edcca.compensation, -126, 126, -6));
-	append('edcca_threshold', threshold);
+	if (chosen && edcca.compensation != null)
+		append('edcca_compensation', integer_or_default(edcca.compensation, -126, 126, -6));
+	if (chosen && edcca.thres_0 != null)
+		append('edcca_threshold', [
+			integer_or_default(edcca.thres_0, -126, 0, -60),
+			integer_or_default(edcca.thres_1, -126, 0, -62),
+			integer_or_default(edcca.thres_2, -126, 0, -59),
+			integer_or_default(edcca.thres_3, -126, 0, -54),
+		]);
 }
 
 function device_htmode_append(config) {

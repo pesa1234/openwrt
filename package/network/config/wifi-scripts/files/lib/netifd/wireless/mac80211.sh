@@ -165,11 +165,23 @@ mac80211_append_edcca_config() {
 
 	edcca_enable="$(uci -q get advanced.@edcca[0].edcca_enable)"
 	mac80211_validate_integer "$edcca_enable" 0 1 || edcca_enable=1
+	append base_cfg "edcca_enable=$edcca_enable" "$N"
+
+	# Without a profile of luci-app-advanced the firmware keeps its own
+	# thresholds and hostapd its compensation (-6), as MediaTek ships
+	# them. "default" was the name of these values before "auto".
+	case "$(uci -q get advanced.@edcca[0].profile)" in
+		auto|default) return ;;
+	esac
 
 	edcca_compensation="$(uci -q get advanced.@edcca[0].compensation)"
-	mac80211_validate_integer "$edcca_compensation" -126 126 || edcca_compensation=-6
+	if [ -n "$edcca_compensation" ]; then
+		mac80211_validate_integer "$edcca_compensation" -126 126 || edcca_compensation=-6
+		append base_cfg "edcca_compensation=$edcca_compensation" "$N"
+	fi
 
 	thres_0="$(uci -q get advanced.@edcca[0].thres_0)"
+	[ -n "$thres_0" ] || return
 	mac80211_validate_integer "$thres_0" -126 0 || thres_0=-60
 	thres_1="$(uci -q get advanced.@edcca[0].thres_1)"
 	mac80211_validate_integer "$thres_1" -126 0 || thres_1=-62
@@ -177,9 +189,6 @@ mac80211_append_edcca_config() {
 	mac80211_validate_integer "$thres_2" -126 0 || thres_2=-59
 	thres_3="$(uci -q get advanced.@edcca[0].thres_3)"
 	mac80211_validate_integer "$thres_3" -126 0 || thres_3=-54
-
-	append base_cfg "edcca_enable=$edcca_enable" "$N"
-	append base_cfg "edcca_compensation=$edcca_compensation" "$N"
 	append base_cfg "edcca_threshold=$thres_0 $thres_1 $thres_2 $thres_3" "$N"
 }
 
