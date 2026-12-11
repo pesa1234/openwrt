@@ -1,0 +1,115 @@
+Subject: [PATCH] wifi: mt76: mt7915: keep the EDCCA settings across channel
+ changes
+
+hostapd sends its EDCCA settings once, when the interface comes up.
+On every channel change mt7915_config() then put the firmware back to
+auto mode with no compensation, and the firmware's channel switch
+rewrites the BW40 and BW80 thresholds: on an MT7986 the 5 GHz radio
+read -60/-66/-63 dBm after the ZWDFS switch from 36/80 to 64/160 MHz,
+with -60/-62/-59 configured, while the 2.4 GHz radio, which had not
+switched, still read -60/-62/-59. A compensation change does not touch
+the thresholds the firmware reports.
+
+Keep what hostapd set in the phy and send it again on a channel
+change: the mode and compensation before the switch, in place of the
+reset, and the thresholds after it. With nothing set by hostapd the
+firmware still gets auto with no compensation.
+
+---
+ mt7915/main.c   | 16 +++++++++++++---
+ mt7915/mt7915.h | 13 +++++++++++++
+ mt7915/vendor.c | 13 +++++++++++++
+ 3 files changed, 39 insertions(+), 3 deletions(-)
+
+diff --git a/mt7915/main.c b/mt7915/main.c
+index a5df54c..fae3418 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -612,12 +612,22 @@ static int mt7915_config(struct ieee80211_hw *hw, int radio_idx,
+ 			mutex_unlock(&dev->mt76.mutex);
+ 		}
+ #endif
+-		ret = mt7915_mcu_set_edcca(phy, EDCCA_CTRL_SET_EN, NULL, 0);
+-			if (ret)
+-				return ret;	
++		ret = mt7915_mcu_set_edcca(phy, EDCCA_CTRL_SET_EN,
++					   phy->edcca.set ? &phy->edcca.mode : NULL,
++					   phy->edcca.compensation);
++		if (ret)
++			return ret;
+ 		ret = mt76_update_channel(phy->mt76);
+ 		if (ret)
+ 			return ret;
++		if (phy->edcca.thres_set &&
++		    !(phy->edcca.set &&
++		      phy->edcca.mode == EDCCA_MODE_FORCE_DISABLE)) {
++			ret = mt7915_mcu_set_edcca(phy, EDCCA_CTRL_SET_THERS,
++						   phy->edcca.thres, 0);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 
+ 	if (changed & (IEEE80211_CONF_CHANGE_POWER |
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index 52d52ae..ff62363 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -391,6 +391,19 @@ struct mt7915_phy {
+ 	struct mt7915_air_monitor_ctrl amnt_ctrl;
+ #endif
+ 	struct mt7915_scs_ctrl scs_ctrl;
++
++	/* The EDCCA settings hostapd set. On a channel change they are
++	 * sent again: mt7915_config() used to put the firmware back to
++	 * auto with no compensation, and the firmware's switch rewrites
++	 * the BW40 and BW80 thresholds.
++	 */
++	struct {
++		bool set;
++		u8 mode;
++		s8 compensation;
++		bool thres_set;
++		u8 thres[3];
++	} edcca;
+ };
+ 
+ #ifdef MTK_DEBUG
+diff --git a/mt7915/vendor.c b/mt7915/vendor.c
+index 7ffc625..3379865 100644
+--- a/mt7915/vendor.c
++++ b/mt7915/vendor.c
+@@ -1450,6 +1450,7 @@ static int mt7915_vendor_edcca_ctrl(struct wiphy *wiphy,
+ 	u8 edcca_mode;
+ 	s8 edcca_compensation = 0;
+ 	u8 edcca_value[EDCCA_THRES_NUM] = {0};
++	int i;
+ 
+ 	err = nla_parse(tb, MTK_VENDOR_ATTR_EDCCA_CTRL_MAX, data, data_len,
+ 			edcca_ctrl_policy, NULL);
+@@ -1477,6 +1478,9 @@ static int mt7915_vendor_edcca_ctrl(struct wiphy *wiphy,
+ 				"EDCCA enable request failed: ret=%d\n", err);
+ 			return err;
+ 		}
++		phy->edcca.set = true;
++		phy->edcca.mode = edcca_value[0];
++		phy->edcca.compensation = edcca_compensation;
+ 		dev_info(phy->dev->mt76.dev,
+ 			 "EDCCA enable request accepted by driver: mode=%s compensation=%d\n",
+ 			 edcca_value[0] ? "auto" : "force-disable",
+@@ -1503,6 +1507,15 @@ static int mt7915_vendor_edcca_ctrl(struct wiphy *wiphy,
+ 				"EDCCA threshold request failed: ret=%d\n", err);
+ 			return err;
+ 		}
++		/* 0x7f keeps the current value of that bandwidth, also
++		 * when it is sent again after a channel change.
++		 */
++		if (!phy->edcca.thres_set)
++			memset(phy->edcca.thres, 0x7f, sizeof(phy->edcca.thres));
++		for (i = 0; i < EDCCA_THRES_NUM; i++)
++			if (edcca_value[i] != 0x7f)
++				phy->edcca.thres[i] = edcca_value[i];
++		phy->edcca.thres_set = true;
+ 		dev_info(phy->dev->mt76.dev,
+ 			 "EDCCA threshold request accepted by driver: BW20=%d BW40=%d BW80=%d\n",
+ 			 (s8)edcca_value[0], (s8)edcca_value[1],
