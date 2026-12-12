@@ -1,0 +1,70 @@
+Subject: [PATCH] net: ethernet: mtk_eth_soc: enable the CDM special tag only
+ with a DSA switch
+
+On NETSYS v2 and later the CDM has a single special tag setting for every
+GDM. 999-9901 turns it on unconditionally, so that RSS spreads what the
+ports of a DSA switch receive (MT7986 with an MT7531). On a board without
+a switch, such as the GL-MT3000 (MT7981, one PHY per GMAC), it makes the
+CDM look for a tag that is not there: RSS then leaves everything on
+ring 0, as it does on the GL-MT6000 for its WAN GMAC.
+
+Keep the tag on only if a DSA switch hangs off one of our MACs, found in
+the device tree as a node whose "ethernet" phandle points at one of them.
+Boards with a switch keep the 999-9901 behaviour; the others get what
+upstream does on these SoCs, the tag left off, as the MediaTek 5.4 SDK
+does too (it enables it only when the netdev uses DSA). NETSYS v1 is
+unchanged.
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4867,6 +4867,37 @@ static int mtk_napi_init(struct mtk_eth
+ 	return 0;
+ }
+ 
++/* NETSYS v2 and later have one CDM special tag setting for every GDM. On,
++ * the CDM takes what a GDM hands to the PDMA as carrying the tag a DSA switch
++ * puts after the MAC addresses; RSS then spreads only what such a MAC
++ * receives, and everything a MAC without a switch receives lands on ring 0.
++ * Keep it on only if a DSA switch hangs off one of our MACs.
++ */
++static bool mtk_has_dsa_conduit(struct mtk_eth *eth)
++{
++	struct device_node *np, *mac_np;
++	bool found = false;
++
++	for_each_node_with_property(np, "ethernet") {
++		if (!of_device_is_available(np))
++			continue;
++
++		mac_np = of_parse_phandle(np, "ethernet", 0);
++		if (!mac_np)
++			continue;
++
++		found = mac_np->parent == eth->dev->of_node &&
++			of_device_is_available(mac_np);
++		of_node_put(mac_np);
++		if (found) {
++			of_node_put(np);
++			break;
++		}
++	}
++
++	return found;
++}
++
+ static int mtk_hw_init(struct mtk_eth *eth, bool reset)
+ {
+ 	u32 dma_mask = ETHSYS_DMA_AG_MAP_PDMA | ETHSYS_DMA_AG_MAP_QDMA |
+@@ -4954,7 +4985,11 @@ static int mtk_hw_init(struct mtk_eth *e
+ 	mtk_w32(eth, val | MTK_CDMQ_STAG_EN, MTK_CDMQ_IG_CTRL);
+ 
+ 	val = mtk_r32(eth, MTK_CDMP_IG_CTRL);
+-	mtk_w32(eth, val | MTK_CDMP_STAG_EN, MTK_CDMP_IG_CTRL);
++	if (mtk_is_netsys_v1(eth) || mtk_has_dsa_conduit(eth))
++		val |= MTK_CDMP_STAG_EN;
++	else
++		val &= ~MTK_CDMP_STAG_EN;
++	mtk_w32(eth, val, MTK_CDMP_IG_CTRL);
+ 
+ 	if (mtk_is_netsys_v1(eth))
+ 		mtk_w32(eth, 1, MTK_CDMP_EG_CTRL);
