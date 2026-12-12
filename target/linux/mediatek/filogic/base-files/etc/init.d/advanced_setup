@@ -22,6 +22,15 @@ vpn_dev()
 		[ -e "/sys/class/net/$1/tun_flags" ]
 }
 
+# A PPP device (pppoe-wan, whatever its name). RSS can't spread PPPoE, so it
+# all lands on one ring and one CPU, which also decapsulates it; steering the
+# PPP device spreads what follows, as for a VPN tunnel. The hotplug script
+# checks the same, as the device comes back at each reconnection.
+ppp_dev()
+{
+	grep -qsx 'DEVTYPE=ppp' "/sys/class/net/$1/uevent"
+}
+
 eth_opt()
 {
 	uci -q get "advanced.@advanced_packet_steering[0].$1"
@@ -64,6 +73,7 @@ DEFAULT_RPS=0
 
 RPS_IF_LIST=""
 VPN_IF_LIST=""
+PPP_IF_LIST=""
 NUM_WIFI_CARD=0
 WIFI_RADIO1=0
 WIFI_RADIO2=0
@@ -90,6 +100,9 @@ get_if_info()
 		elif vpn_dev "$vif"; then
 			RPS_IF_LIST="$RPS_IF_LIST $vif"
 			VPN_IF_LIST="$VPN_IF_LIST $vif"
+		elif ppp_dev "$vif"; then
+			RPS_IF_LIST="$RPS_IF_LIST $vif"
+			PPP_IF_LIST="$PPP_IF_LIST $vif"
 		fi
 	done;
 	logger -s "smp_affinity: RPS_IF_LIST = $RPS_IF_LIST"
@@ -767,6 +780,17 @@ if [ "$rps_setting" = "0" ]; then
 	fi
 else
 	logger -s "smp_affinity: # RPS done by packet steering script"
+	# That one steers only devices with hardware under them: take off
+	# the VPN tunnels and PPP devices what an advanced mode gave them,
+	# which they would keep until they are made again.
+	virt_list=""
+	for i in $RPS_IF_LIST; do
+		case " $VPN_IF_LIST $PPP_IF_LIST " in
+			*" $i "*) virt_list="$virt_list $i" ;;
+		esac
+	done
+	RPS_IF_LIST="$virt_list"
+	set_rps_cpus 0
 fi
 
 
