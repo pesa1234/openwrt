@@ -440,7 +440,18 @@ gl_mt6000()
 	fi
 
 	BRIDGE_MEMBERS=$(echo $BRIDGE_MEMBERS | tr ' ' '\n' | sort -u | tr '\n' ' ')
-	
+
+	# The WAN port as a port of the LAN bridge, as in an access point that
+	# takes its uplink there: eth1 receives on ring 0 all the same, since
+	# the CDM special tag is on for the switch behind eth0, so it gets the
+	# WAN's steering, off CPU0, and not the other members' (CPU0).
+	case " $BRIDGE_MEMBERS " in
+	*" eth1 "*)
+		BRIDGE_MEMBERS=$(echo " $BRIDGE_MEMBERS " | sed 's/ eth1 / /')
+		WAN_IF_LIST=$(echo $WAN_IF_LIST eth1 | tr ' ' '\n' | sort -u | tr '\n' ' ')
+		;;
+	esac
+
 	logger -s "smp_affinity: WAN_IF_LIST = $WAN_IF_LIST"
 	logger -s "smp_affinity: VPN_IF_LIST = $VPN_IF_LIST"
 	logger -s "smp_affinity: BRIDGE_LIST = $BRIDGE_MEMBERS"
