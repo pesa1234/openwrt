@@ -1,0 +1,114 @@
+Subject: [PATCH] wifi: mt76: mt7915: fix tx retry and failure counting
+
+With PPDU TXS on (0022), both the PPDU TXS and TX_FREE add to the tx
+retry and failure counters of a station:
+- TX_FREE added the retries of each MPDU to tx_failed, so every frame
+  delivered after a retry counted as a failure;
+- the PPDU TXS added MT_TXS6_MPDU_FAIL_CNT, the MPDUs left unacked by
+  one PPDU, which are sent again and show up as retries;
+- the PPDU TXS added the retries again on top of those of TX_FREE.
+On the GL-MT6000, iw showed 16000 more tx failed for a station that
+received 310000 UDP frames without loss.
+
+Count a failure only from the drop flag of TX_FREE. Take the retries
+from the attempt count of TX_FREE v3 (mt7916, mt7981, mt7986), and from
+the PPDU TXS only on mt7915, whose TX_FREE field is the tx latency.
+Count TX_FREE also with WED on.
+
+Based on patches 9012 ("wifi: mt76: mt7915: fix tx retry and failure
+counting") and 0016 ("wifi: mt76: mt7915: enable PPDU TXS for tx
+statistics") of cmonroe/feed-wifi-master, by Chad Monroe
+<chad@monroe.io>; the rest of 0016 is already in 0011, 0022 and
+9999-35..40.
+---
+ mt76_connac_mac.c |  4 ----
+ mt7915/mac.c      | 42 ++++++++++++++++++++++++------------------
+ mt7915/mac.h      |  3 ++-
+ 3 files changed, 26 insertions(+), 23 deletions(-)
+
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -664,10 +664,6 @@ bool mt76_connac2_mac_fill_txs(struct mt
+ 		stats->tx_bytes +=
+ 			le32_get_bits(txs_data[5], MT_TXS5_MPDU_TX_BYTE) -
+ 			le32_get_bits(txs_data[7], MT_TXS7_MPDU_RETRY_BYTE);
+-		stats->tx_failed +=
+-			le32_get_bits(txs_data[6], MT_TXS6_MPDU_FAIL_CNT);
+-		stats->tx_retries +=
+-			le32_get_bits(txs_data[7], MT_TXS7_MPDU_RETRY_CNT);
+ 
+ 		if (wcid->sta) {
+ 			struct ieee80211_sta *sta;
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -906,22 +906,19 @@ mt7915_mac_tx_free(struct mt7915_dev *de
+ 			continue;
+ 		}
+ 
+-		if (!mtk_wed_device_active(&mdev->mmio.wed) && wcid) {
+-			u32 tx_retries = 0, tx_failed = 0, count;
++		if (wcid && v3 && (info & MT_TX_FREE_MPDU_HEADER_V3)) {
++			u32 count = FIELD_GET(MT_TX_FREE_COUNT_V3, info);
+ 
+-			if (v3 && (info & MT_TX_FREE_MPDU_HEADER_V3)) {
+-				count = FIELD_GET(MT_TX_FREE_COUNT_V3, info);
+-				tx_retries = count ? count - 1 : 0;
+-				tx_failed = tx_retries +
+-					!!FIELD_GET(MT_TX_FREE_STAT_V3, info);
+-			} else if (!v3 && (info & MT_TX_FREE_MPDU_HEADER)) {
+-				count = FIELD_GET(MT_TX_FREE_COUNT, info);
+-				tx_retries = count ? count - 1 : 0;
+-				tx_failed = tx_retries +
+-					!!FIELD_GET(MT_TX_FREE_STAT, info);
+-			}
+-			wcid->stats.tx_retries += tx_retries;
+-			wcid->stats.tx_failed += tx_failed;
++			if (count)
++				wcid->stats.tx_retries += count - 1;
++			wcid->stats.tx_failed +=
++				!!FIELD_GET(MT_TX_FREE_STAT_V3, info);
++		} else if (wcid && !v3 && (info & MT_TX_FREE_MPDU_HEADER)) {
++			/* pre-v3 has no attempt count; retries come from
++			 * PPDU TXS in mt7915_mac_add_txs()
++			 */
++			wcid->stats.tx_failed +=
++				!!FIELD_GET(MT_TX_FREE_STAT, info);
+ 		}
+ 
+ 		if (mtk_wed_device_active(&mdev->mmio.wed))
+@@ -1009,10 +1006,19 @@ static void mt7915_mac_add_txs(struct mt
+ 
+ 	msta = container_of(wcid, struct mt7915_sta, wcid);
+ 
+-	if (le32_get_bits(txs_data[0], MT_TXS0_TXS_FORMAT) == MT_TXS_PPDU_FMT)
++	if (le32_get_bits(txs_data[0], MT_TXS0_TXS_FORMAT) == MT_TXS_PPDU_FMT) {
++		/* MT_TXS6_MPDU_FAIL_CNT counts the MPDUs left unacked by one
++		 * PPDU, which come again as retries: tx_failed comes from the
++		 * TX_FREE drop flag. Only the TX_FREE of mt7915 has no attempt
++		 * count, so its retries come from here.
++		 */
++		if (is_mt7915(&dev->mt76))
++			wcid->stats.tx_retries +=
++				le32_get_bits(txs_data[7], MT_TXS7_MPDU_RETRY_CNT);
+ 		mt76_connac2_mac_fill_txs(&dev->mt76, wcid, pid, txs_data);
+-	else
++	} else {
+ 		mt76_connac2_mac_add_txs_skb(&dev->mt76, wcid, pid, txs_data);
++	}
+ 
+ 	if (!wcid->sta)
+ 		goto out;
+--- a/mt7915/mac.h
++++ b/mt7915/mac.h
+@@ -8,9 +8,10 @@
+ 
+ #define MT_TX_FREE_VER			GENMASK(18, 16)
+ #define MT_TX_FREE_MSDU_CNT_V0		GENMASK(6, 0)
+-/* 0: success, others: dropped */
++/* pre-v3: tx latency, not an attempt count */
+ #define MT_TX_FREE_COUNT		GENMASK(12, 0)
+ #define MT_TX_FREE_COUNT_V3		GENMASK(27, 24)
++/* 0: success, others: dropped */
+ #define MT_TX_FREE_STAT			GENMASK(14, 13)
+ #define MT_TX_FREE_STAT_V3		GENMASK(29, 28)
+ #define MT_TX_FREE_MPDU_HEADER		BIT(15)
