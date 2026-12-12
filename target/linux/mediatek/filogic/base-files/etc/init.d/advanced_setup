@@ -771,6 +771,13 @@ fi
 
 
 [ -n "$RPS_ONLY" ] || set_smp_affinity
+
+# The generic packet steering ran at boot, before the IRQs above were
+# pinned, and placed RPS by where they were then (all on CPU0): run it
+# again now that they are where they stay.
+if [ -z "$RPS_ONLY" ] && [ "$rps_setting" != "0" ]; then
+	/etc/init.d/packet_steering reload
+fi
 #end of file
 }
 
