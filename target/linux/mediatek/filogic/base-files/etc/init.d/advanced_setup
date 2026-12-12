@@ -545,8 +545,17 @@ gl_mt3000()
 	num_of_wifi=$1
 	DEFAULT_RPS=0
 
-	# MT7981 has RSS disabled: PDMA0 handles RX and FE1 handles TX.
-	eth_irq_rx=221
+	# With RSS the frame engine receives on four rings, PDMA0-3, one
+	# interrupt each; without it, on PDMA0 only. FE1 handles TX.
+	eth_irq_rx0=221
+	eth_irq_rx1=
+	eth_irq_rx2=
+	eth_irq_rx3=
+	if [ -d /sys/class/net/eth0/queues/rx-3 ]; then
+		eth_irq_rx1=222
+		eth_irq_rx2=223
+		eth_irq_rx3=224
+	fi
 	eth_irq_tx=229
 	wifi1_irq=
 	wifi2_irq=
@@ -564,11 +573,39 @@ gl_mt3000()
 		fi
 	fi
 
+	for vif in $NET_IF_LIST;
+	do
+		if [[ "$vif" == "wlan"* ]] || [[ "$vif" == "phy"* ]]; then
+			WIFI_IF_LIST="$WIFI_IF_LIST $vif"
+		fi
+	done;
+
 	# Please update the CPU binding in each cases.
 	# CPU#_AFFINITY="add binding irq number here"
 	# CPU#_RPS="add binding interface name here"
-	if [ "$num_of_wifi" = "0" ]; then
-		CPU0_AFFINITY="$eth_irq_rx"
+	if [ -n "$eth_irq_rx1" ]; then
+		# Two rings per CPU, so RSS spreads the Ethernet ports over
+		# both; the Wi-Fi stays on CPU0 and TX on CPU1, as without RSS.
+		CPU0_AFFINITY="$wifi1_irq $wifi2_irq $wifi3_irq $eth_irq_rx0 $eth_irq_rx2"
+		CPU1_AFFINITY="$eth_irq_rx1 $eth_irq_rx3 $eth_irq_tx"
+
+		# RSS already spreads what the Ethernet ports receive, and
+		# steering would move it off the CPU of its ring. The Wi-Fi
+		# interfaces go to CPU1, off their IRQ's CPU, as the generic
+		# packet steering puts them (it measured a little better
+		# than both CPUs). The advanced mode adds the VPN tunnels and
+		# a PPPoE WAN, which RSS leaves all on ring 0 (CPU0), over
+		# both CPUs: that took a 1G line with SQM from 6.5/11.9 ms
+		# (ping p50/p90 under two clients) to 1.3/3.7 ms.
+		rps_type=$(uci get advanced.@advanced_packet_steering[0].advanced_packet_steering_enable 2>/dev/null)
+		CPU0_RPS=""
+		CPU1_RPS="$WIFI_IF_LIST"
+		if [ "$rps_type" = "2" ]; then
+			CPU0_RPS="$VPN_IF_LIST $PPP_IF_LIST"
+			CPU1_RPS="$CPU1_RPS $VPN_IF_LIST $PPP_IF_LIST"
+		fi
+	elif [ "$num_of_wifi" = "0" ]; then
+		CPU0_AFFINITY="$eth_irq_rx0"
 		CPU1_AFFINITY="$eth_irq_tx"
 
 		CPU0_RPS="$RPS_IF_LIST"
@@ -576,7 +613,7 @@ gl_mt3000()
 	else
 		#we bound all wifi card to cpu0 and bound eth to cpu1
 		CPU0_AFFINITY="$wifi1_irq $wifi2_irq $wifi3_irq"
-		CPU1_AFFINITY="$eth_irq_rx $eth_irq_tx"
+		CPU1_AFFINITY="$eth_irq_rx0 $eth_irq_tx"
 
 		CPU0_RPS="$RPS_IF_LIST"
 		CPU1_RPS="$RPS_IF_LIST"
