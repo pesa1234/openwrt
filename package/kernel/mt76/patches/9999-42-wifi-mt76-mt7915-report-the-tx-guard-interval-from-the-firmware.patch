@@ -27,20 +27,22 @@ Changes from MediaTek's version:
 - send the query as a read, and stop asking after a lost or short answer:
   here a lost answer starts a full reset (mt7915_mcu_parse_response),
   which would come again every second;
-- take the lock only for a station not queued yet.
+- take the lock only for a station not queued yet;
+- take the stations off the per-phy lists at a full reset, as the
+  restart adds them again and reinitializes their list entries.
 
 Patch 9999-37 keeps the short GI of a VHT station across the tx statuses
 until the next query; its comment now names the query.
 ---
- mt76_connac_mac.c |    5 -
- mt76_connac_mcu.h |    1 
- mt7915/init.c     |    4 +
- mt7915/mac.c      |   78 ++++++++++++++----------
- mt7915/main.c     |    6 +
- mt7915/mcu.c      |  170 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
- mt7915/mcu.h      |   61 +++++++++++++++++++
- mt7915/mt7915.h   |    9 ++
- 8 files changed, 299 insertions(+), 35 deletions(-)
+ mt76_connac_mac.c |   5 +-
+ mt76_connac_mcu.h |   1 +
+ mt7915/init.c     |   4 ++
+ mt7915/mac.c      |  94 ++++++++++++++++---------
+ mt7915/main.c     |   6 ++
+ mt7915/mcu.c      | 170 ++++++++++++++++++++++++++++++++++++++++++++++
+ mt7915/mcu.h      |  61 +++++++++++++++++
+ mt7915/mt7915.h   |   9 +++
+ 8 files changed, 315 insertions(+), 35 deletions(-)
 
 --- a/mt76_connac_mac.c
 +++ b/mt76_connac_mac.c
@@ -180,7 +182,37 @@ until the next query; its comment now names the query.
  
  out:
  	rcu_read_unlock();
-@@ -2137,6 +2121,29 @@ void mt7915_capi_sta_rc_work(void *data,
+@@ -1424,6 +1408,15 @@ mt7915_mac_reset_cntdwn_iter(void *priv,
+ }
+ 
+ static void
++mt7915_mac_stats_list_reset(struct mt7915_phy *phy)
++{
++	spin_lock_bh(&phy->stats_lock);
++	while (!list_empty(&phy->stats_list))
++		list_del_init(phy->stats_list.next);
++	spin_unlock_bh(&phy->stats_lock);
++}
++
++static void
+ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ {
+ 	struct mt7915_twt_flow *flow, *tmp;
+@@ -1483,6 +1476,13 @@ mt7915_mac_full_reset(struct mt7915_dev
+ 		list_del_init(dev->sta_rc_list.next);
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
++	/* the restart adds the stations again, which reinitializes their
++	 * stats_list entries: take them off the lists first
++	 */
++	mt7915_mac_stats_list_reset(&dev->phy);
++	if (phy2)
++		mt7915_mac_stats_list_reset(phy2);
++
+ 	list_for_each_entry_safe(flow, tmp, &dev->twt_list, list) {
+ 		struct mt7915_sta *msta;
+ 
+@@ -2137,6 +2137,29 @@ void mt7915_capi_sta_rc_work(void *data,
  }
  #endif
  
@@ -210,7 +242,7 @@ until the next query; its comment now names the query.
  void mt7915_mac_sta_rc_work(struct work_struct *work)
  {
  	struct mt7915_dev *dev = container_of(work, struct mt7915_dev, rc_work);
-@@ -2256,6 +2263,11 @@ void mt7915_mac_work(struct work_struct
+@@ -2256,6 +2279,11 @@ void mt7915_mac_work(struct work_struct
  		}
  	}
  
