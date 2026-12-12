@@ -1,7 +1,10 @@
-# The GL-MT6000 setup that measured best on lines of 1 and 2.5 Gbit/s:
+# The setup that measured best on the GL-MT6000 (lines of 1 and 2.5 Gbit/s)
+# and on the GL-MT3000 (1 Gbit/s lines on its 2.5 Gbit/s WAN port):
 # advanced_setup's packet steering (mode 2) in place of the generic one,
-# software flow offloading that keeps SQM in the path, and cake_mq for
-# SQM. Hardware offloading stays off, as it skips SQM.
+# software flow offloading that keeps SQM in the path, and cake_mq for SQM.
+# Hardware offloading stays off, as it skips SQM. Mode 2 spreads what RSS
+# leaves on one ring (the GL-MT6000's WAN port, and on both a PPPoE WAN and
+# the VPN tunnels); on the GL-MT3000 it steers the Wi-Fi as the generic one.
 #
 # Only on a first boot without settings. The advanced config is not there
 # yet then, as luci-app-advanced's 80_advanced makes it, so an upgrade
@@ -10,8 +13,16 @@
 
 . /lib/functions.sh
 
-case "$(board_name)" in
-glinet,gl-mt6000) ;;
+# logd is not up yet at the first boot's uci-defaults: the kernel log is,
+# and logread shows it later.
+msg() {
+	echo "<5>advanced-default-profile: $*" > /dev/kmsg 2>/dev/null
+}
+
+board="$(board_name)"
+case "$board" in
+glinet,gl-mt6000) wan=eth1 ;;
+glinet,gl-mt3000) wan=eth0 ;;
 *) exit 0 ;;
 esac
 
@@ -21,8 +32,8 @@ touch /etc/config/advanced
 uci -q get advanced.@advanced_packet_steering[0] >/dev/null ||
 	uci -q add advanced advanced_packet_steering >/dev/null
 
-# Mode 2 runs only with the generic packet steering off: turn that off
-# when it is not set, but leave it on where it was set so.
+# Mode 2 runs only with the generic packet steering off: turn that off when
+# it is not set, but leave it on where it was set so.
 steering="$(uci -q get network.globals.packet_steering)"
 if [ -z "$steering" ]; then
 	uci -q get network.globals >/dev/null ||
@@ -31,23 +42,46 @@ if [ -z "$steering" ]; then
 	uci commit network
 	steering=0
 fi
-[ "$steering" = 0 ] &&
+if [ "$steering" = 0 ]; then
 	uci set advanced.@advanced_packet_steering[0].advanced_packet_steering_enable=2
+	msg "packet steering: advanced_setup's mode 2, the generic one off"
+else
+	msg "packet steering: the generic one, set so in the network config"
+fi
 uci commit advanced
 
-if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ] &&
-   [ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" != 1 ]; then
+# Not on an image without the firewall, such as a dumb access point's.
+if ! uci -q get firewall.@defaults[0] >/dev/null; then
+	msg "no firewall: flow offloading left out"
+elif [ -n "$(uci -q get firewall.@defaults[0].flow_offloading)" ] ||
+     [ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" = 1 ]; then
+	msg "flow offloading already set: left as it is"
+else
 	uci set firewall.@defaults[0].flow_offloading=1
 	uci set firewall.@defaults[0].flow_offloading_sqm=1
 	uci commit firewall
+	msg "software flow offloading with SQM on"
 fi
 
-# The WAN queue sqm-scripts ships, off until the line's rates are set.
+# The WAN queue sqm-scripts ships, off until the line's rates are set. It
+# is named after eth1 and set on it, which on the GL-MT3000 is the LAN
+# port: there it moves to the WAN port.
 if [ "$(uci -q get sqm.eth1.interface)" = eth1 ] &&
    [ "$(uci -q get sqm.eth1.qdisc)" = cake ] &&
    [ "$(uci -q get sqm.eth1.use_mq)" != 1 ]; then
-	uci set sqm.eth1.use_mq=1
+	q=eth1
+	if [ "$wan" != eth1 ] && ! uci -q get "sqm.$wan" >/dev/null; then
+		uci rename sqm.eth1="$wan"
+		uci set "sqm.$wan.interface=$wan"
+		q="$wan"
+	fi
+	uci set "sqm.$q.use_mq=1"
 	uci commit sqm
+	msg "SQM queue $q on $(uci -q get "sqm.$q.interface") with cake_mq, off until its rates are set"
+elif ! uci -q show sqm >/dev/null 2>&1; then
+	msg "no sqm-scripts: SQM left out"
+else
+	msg "no SQM queue as sqm-scripts ships it: SQM left as it is"
 fi
 
 exit 0
