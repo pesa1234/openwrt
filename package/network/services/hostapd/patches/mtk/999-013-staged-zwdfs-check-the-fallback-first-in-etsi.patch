@@ -1,0 +1,73 @@
+Subject: [PATCH] hostapd: check the fallback of a staged AP of 100-128 first in ETSI
+
+With staged_zwdfs_fallback=upper the background chain checked channel
+132 while the block was in its NOP or once the AP had reached the block.
+A radar in the first minutes at 160 MHz, before that check had ended,
+still sent the AP to 36-48.
+
+In ETSI a channel stays available after its CAC until a radar, so check
+132 before the block: on the first pass the AP reaches 160 MHz 6 minutes
+later, and the fallback is there from the first radar in the block.
+Elsewhere a channel stays available only while the background chain
+watches it, so the order there stays as it was.
+---
+--- a/src/ap/dfs.c
++++ b/src/ap/dfs.c
+@@ -612,18 +612,27 @@
+ }
+ 
+ 
++/* The fallback can be checked and is not available yet. */
++static bool dfs_staged_fallback_missing(struct hostapd_iface *iface)
++{
++	struct hostapd_hw_modes *mode = iface->current_mode;
++	int idx, n_chans = dfs_staged_fallback_chans(iface, &idx);
++
++	return n_chans && !dfs_staged_on_fallback(iface) &&
++		!dfs_chan_range_available(mode, idx, n_chans, DFS_AVAILABLE) &&
++		dfs_chan_range_available(mode, idx, n_chans, DFS_ANY_CHANNEL);
++}
++
++
+ /*
+  * Use the idle background chain to clear the fallback above the block, so
+  * that a radar on the block finds it available.
+  */
+ static int dfs_staged_check_fallback(struct hostapd_iface *iface)
+ {
+-	struct hostapd_hw_modes *mode = iface->current_mode;
+ 	int idx, n_chans = dfs_staged_fallback_chans(iface, &idx);
+ 
+-	if (!n_chans || dfs_staged_on_fallback(iface) ||
+-	    dfs_chan_range_available(mode, idx, n_chans, DFS_AVAILABLE) ||
+-	    !dfs_chan_range_available(mode, idx, n_chans, DFS_ANY_CHANNEL))
++	if (!dfs_staged_fallback_missing(iface))
+ 		return 0;
+ 
+ 	return dfs_staged_background_cac(iface, 132, n_chans, "fallback ");
+@@ -636,7 +645,8 @@
+  * block. The step switches where the channels are available, starts the
+  * background CAC of the half that is missing where it is usable, and
+  * otherwise waits for the end of its NOP. While the block waits, and once the
+- * AP has reached it, the background chain clears the fallback above it.
++ * AP has reached it, the background chain clears the fallback above it; in
++ * ETSI also before it checks the block.
+  */
+ static int dfs_staged_upper_step(struct hostapd_iface *iface)
+ {
+@@ -734,6 +744,15 @@
+ 		return dfs_staged_check_fallback(iface);
+ 	}
+ 
++	/* In ETSI a channel stays available after its check until a radar,
++	 * so the fallback is checked before the block and is ready from the
++	 * first radar there. Elsewhere it stays available only while the
++	 * background chain watches it, which it does once the AP has reached
++	 * the block. */
++	if (iface->dfs_domain == HOSTAPD_DFS_REGION_ETSI &&
++	    dfs_staged_fallback_missing(iface))
++		return dfs_staged_check_fallback(iface);
++
+ 	return dfs_staged_background_cac(iface, block, 4, "");
+ }
+ 
