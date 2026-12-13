@@ -1,0 +1,293 @@
+Subject: [PATCH] hostapd: stage zero-wait DFS for the 100-128 block on MT7981
+
+Staged zero-wait DFS covered the 36-64 block only. An AP configured in
+100-128 had no background CAC, and after radar it stayed wherever the
+channel switch took it, so that a second AP had to share 36-64 or both
+had to drop to 80 MHz.
+
+Where staged_zwdfs_channel lies in 100-128, wait on non-DFS 36-48 at
+80 MHz and enter the block only once the background chain has cleared
+it, with no CAC on the live channel. At 160 MHz enter the lower half,
+100-112, first: it lies outside the ETSI weather radar band and clears
+in the 6-minute off-channel CAC. Then clear the upper half, 116-128,
+whose off-channel CAC lasts at least an hour, while the AP serves on the
+lower half, and widen to 160 MHz. Where both halves are cleared already,
+go to 160 MHz at once. After radar on the block, go back to 36-48; the
+end of the NOP starts the CAC again.
+
+Only these switches, which no radar asked for, keep TX going and use a
+count of 10 beacons, and a failure leaves the AP where it is.
+
+Also show the CAC time of the ETSI weather radar band, 10 minutes and
+1 hour off-channel, in the CAC start event and in the status.
+
+wifi-scripts enables this only on MT7981, whose dedicated receive path
+can check any block. MT7986 checks only the block next to its own and
+keeps the 36-64 staging.
+---
+--- a/src/ap/dfs.c
++++ b/src/ap/dfs.c
+@@ -55,6 +55,42 @@ static bool dfs_use_staged_zwdfs(struct
+ }
+ 
+ 
++/*
++ * Staged zero-wait DFS for a channel of the 160 MHz block 100-128. The AP
++ * waits on non-DFS 36-48 and enters the block only where the background
++ * chain has cleared it. At 160 MHz it enters the lower half, 100-112,
++ * first: that half lies outside the ETSI weather radar band, 5600-5650 MHz,
++ * and clears in the shorter off-channel CAC. The whole block follows once
++ * the upper half, 116-128, has been cleared too.
++ */
++static bool dfs_staged_upper(struct hostapd_iface *iface)
++{
++	int chan = iface->conf->staged_zwdfs_channel;
++
++	return dfs_use_staged_zwdfs(iface) &&
++		chan >= 100 && chan <= 128 && !((chan - 100) % 4);
++}
++
++
++/* ETSI EN 301 893 weather radar band */
++static bool dfs_etsi_weather(int freq, int chan_width, int cf1, int cf2)
++{
++	int width = channel_width_to_int(chan_width);
++
++	if (chan_width == CHAN_WIDTH_80P80) {
++		if (cf2 - 40 < 5650 && cf2 + 40 > 5600)
++			return true;
++		width = 80;
++	}
++	if (width < 20)
++		width = 20;
++	if (!cf1)
++		cf1 = freq;
++
++	return cf1 - width / 2 < 5650 && cf1 + width / 2 > 5600;
++}
++
++
+ static int dfs_get_used_n_chans(struct hostapd_iface *iface, int *seg1)
+ {
+ 	int n_chans = 1;
+@@ -348,6 +384,137 @@ void hostapd_dfs_staged_cac_deinit(struc
+ }
+ 
+ 
++static int hostapd_dfs_request_channel_switch(struct hostapd_iface *iface,
++					      int channel, int freq,
++					      int secondary_channel,
++					      u8 current_vht_oper_chwidth,
++					      u8 new_vht_oper_chwidth,
++					      u8 oper_centr_freq_seg0_idx,
++					      u8 oper_centr_freq_seg1_idx);
++
++/* Set while the staged AP moves on its own, with no radar behind it */
++static bool dfs_staged_planned_csa;
++
++
++static int dfs_staged_chan_idx(struct hostapd_hw_modes *mode, int chan)
++{
++	int i;
++
++	for (i = 0; i < mode->num_channels; i++) {
++		if (mode->channels[i].chan == chan)
++			return i;
++	}
++
++	return -1;
++}
++
++
++/*
++ * One step of the upper block: from 36-48 into the 80 MHz half that comes
++ * first, or from 100-112 to the whole block. The step switches where the
++ * channels are available, starts the background CAC of the half that is
++ * missing where it is usable, and otherwise waits for the end of its NOP.
++ */
++static int dfs_staged_upper_step(struct hostapd_iface *iface)
++{
++	struct hostapd_hw_modes *mode = iface->current_mode;
++	int final_channel = iface->conf->staged_zwdfs_channel;
++	bool wide = iface->conf->staged_zwdfs_width == 160;
++	u8 width = hostapd_get_oper_chwidth(iface->conf);
++	u8 seg0 = hostapd_get_oper_centr_freq_seg0_idx(iface->conf);
++	int block, first, n_chans, block_idx, first_idx, channel, ret;
++	u8 new_width, new_seg0;
++
++	if (iface->state != HAPD_IFACE_ENABLED || iface->cac_started ||
++	    hostapd_csa_in_progress(iface) ||
++	    iface->radar_background.channel > 0)
++		return 0;
++
++	if (iface->conf->channel == 36 &&
++	    width == CONF_OPER_CHWIDTH_80MHZ && seg0 == 42) {
++		block = wide || final_channel < 116 ? 100 : 116;
++		channel = wide && final_channel >= 116 ?
++			final_channel - 16 : final_channel;
++		first = block;
++		n_chans = 4;
++		new_width = CONF_OPER_CHWIDTH_80MHZ;
++		new_seg0 = block + 6;
++		/* Both halves cleared already: straight to 160 MHz */
++		first_idx = dfs_staged_chan_idx(mode, 100);
++		if (wide && first_idx >= 0 &&
++		    dfs_chan_range_available(mode, first_idx, 8,
++					     DFS_AVAILABLE)) {
++			channel = final_channel;
++			n_chans = 8;
++			new_width = CONF_OPER_CHWIDTH_160MHZ;
++			new_seg0 = 114;
++		}
++	} else if (wide && width == CONF_OPER_CHWIDTH_80MHZ && seg0 == 106) {
++		block = 116;
++		channel = final_channel;
++		first = 100;
++		n_chans = 8;
++		new_width = CONF_OPER_CHWIDTH_160MHZ;
++		new_seg0 = 114;
++	} else {
++		return 0;
++	}
++
++	block_idx = dfs_staged_chan_idx(mode, block);
++	first_idx = dfs_staged_chan_idx(mode, first);
++	if (block_idx < 0 || first_idx < 0)
++		return -1;
++
++	if (dfs_chan_range_available(mode, first_idx, n_chans,
++				     DFS_AVAILABLE)) {
++		wpa_printf(MSG_INFO,
++			   "Staged ZWDFS: channels %d-%d available; switching to channel %d at %d MHz",
++			   first, first + 4 * (n_chans - 1), channel,
++			   20 * n_chans);
++		dfs_staged_planned_csa = true;
++		ret = hostapd_dfs_request_channel_switch(
++			iface, channel, 5000 + 5 * channel,
++			((channel - 36) / 4) % 2 ? -1 : 1, width, new_width,
++			new_seg0, 0);
++		dfs_staged_planned_csa = false;
++		return ret;
++	}
++
++	/* The end of the NOP of the half starts its CAC. */
++	if (!dfs_chan_range_available(mode, block_idx, 4, DFS_ANY_CHANNEL))
++		return 0;
++
++	iface->radar_background.channel = block;
++	iface->radar_background.freq = 5000 + 5 * block;
++	iface->radar_background.secondary_channel = 1;
++	iface->radar_background.centr_freq_seg0_idx = block + 6;
++	iface->radar_background.centr_freq_seg1_idx = 0;
++	iface->radar_background.cac_started = 1;
++	iface->radar_background.temp_ch = 1;
++	if (hostapd_start_dfs_cac(iface, iface->conf->hw_mode,
++				  5000 + 5 * block, block,
++				  iface->conf->ieee80211n,
++				  iface->conf->ieee80211ac,
++				  iface->conf->ieee80211ax,
++				  iface->conf->ieee80211be,
++				  1, CONF_OPER_CHWIDTH_80MHZ, block + 6, 0,
++				  true)) {
++		wpa_printf(MSG_WARNING,
++			   "Staged ZWDFS: failed to start CAC on channels %d-%d",
++			   block, block + 12);
++		iface->radar_background.channel = -1;
++		iface->radar_background.cac_started = 0;
++		iface->radar_background.temp_ch = 0;
++		return -1;
++	}
++
++	wpa_printf(MSG_INFO,
++		   "Staged ZWDFS: checking channels %d-%d while AP stays on channel %d",
++		   block, block + 12, iface->conf->channel);
++	return 0;
++}
++
++
+ void hostapd_dfs_start_staged_cac(struct hostapd_iface *iface)
+ {
+ 	struct hostapd_hw_modes *mode;
+@@ -359,6 +526,11 @@ void hostapd_dfs_start_staged_cac(struct
+ 	int secondary_channel;
+ 	int i;
+ 
++	if (dfs_staged_upper(iface)) {
++		dfs_staged_upper_step(iface);
++		return;
++	}
++
+ 	/* At 160 MHz, the lower 80 MHz primary still needs upper-half CAC.
+ 	 * At 80 MHz, 36-48 needs no CAC, so only 52-64 is staged. */
+ 	if (iface->conf->staged_zwdfs_width == 160 &&
+@@ -1193,10 +1365,11 @@ static int hostapd_dfs_request_channel_s
+ 	u8 op_class, chan;
+ 	struct hostapd_channel_info info;
+ 	u8 old_op_class = iface->conf->op_class;
+-	bool staged_expand = dfs_use_staged_zwdfs(iface) &&
+-		current_vht_oper_chwidth == CONF_OPER_CHWIDTH_80MHZ &&
+-		new_vht_oper_chwidth == CONF_OPER_CHWIDTH_160MHZ &&
+-		iface->conf->channel == 36;
++	bool staged_expand = dfs_staged_planned_csa ||
++		(dfs_use_staged_zwdfs(iface) &&
++		 current_vht_oper_chwidth == CONF_OPER_CHWIDTH_80MHZ &&
++		 new_vht_oper_chwidth == CONF_OPER_CHWIDTH_160MHZ &&
++		 iface->conf->channel == 36);
+ 
+ 	wpa_printf(MSG_DEBUG, "DFS will switch to a new channel %d", channel);
+ 	wpa_msg(iface->bss[0]->msg_ctx, MSG_INFO, DFS_EVENT_NEW_CHANNEL
+@@ -1219,8 +1392,9 @@ static int hostapd_dfs_request_channel_s
+ 	/* No radar was seen on the non-DFS AP when entering the cleared block. */
+ 	if (dfs_use_staged_zwdfs(iface) &&
+ 	    !iface->radar_detected &&
+-	    channel == iface->conf->staged_zwdfs_channel &&
+-	    iface->conf->channel == 36) {
++	    (dfs_staged_planned_csa ||
++	     (channel == iface->conf->staged_zwdfs_channel &&
++	      iface->conf->channel == 36))) {
+ 		csa_settings.cs_count = 10;
+ 		csa_settings.block_tx = 0;
+ 	}
+@@ -1405,6 +1579,11 @@ hostapd_dfs_start_channel_switch_backgro
+ 	int i;
+ 	int ret;
+ 
++	if (dfs_staged_upper(iface)) {
++		iface->radar_background.channel = -1;
++		return dfs_staged_upper_step(iface);
++	}
++
+ 	if (dfs_use_staged_zwdfs(iface)) {
+ 		if (iface->state != HAPD_IFACE_ENABLED ||
+ 		    iface->conf->channel != 36 ||
+@@ -1784,6 +1963,16 @@ static int hostapd_dfs_start_channel_swi
+ 	if (iface->cac_started)
+ 		return hostapd_dfs_start_channel_switch_cac(iface);
+ 
++	/* Radar in the upper block: back to non-DFS 36-48, where the staged
++	 * CAC starts again once the NOP of the block ends. */
++	if (dfs_staged_upper(iface) &&
++	    (hostapd_get_oper_centr_freq_seg0_idx(iface->conf) == 106 ||
++	     hostapd_get_oper_centr_freq_seg0_idx(iface->conf) == 114 ||
++	     hostapd_get_oper_centr_freq_seg0_idx(iface->conf) == 122))
++		return hostapd_dfs_request_channel_switch(
++			iface, 36, 5180, 1, current_vht_oper_chwidth,
++			CONF_OPER_CHWIDTH_80MHZ, 42, 0);
++
+ 	/* The original lower 80 MHz block never required CAC. Returning to
+ 	 * it after radar on a staged 80 or 160 MHz channel avoids a new CAC
+ 	 * and lets the staged CAC restart once the NOP ends. */
+@@ -2153,6 +2342,13 @@ int hostapd_dfs_start_cac(struct hostapd
+ 	    iface->dfs_domain == HOSTAPD_DFS_REGION_ETSI &&
+ 	    (hostapd_dfs_is_background_event(iface, freq) || offchannel_cac))
+ 		iface->dfs_cac_ms = 360000;
++	/* ETSI EN 301 893: 10 minutes in 5600-5650 MHz, 1 hour off-channel */
++	if (iface->dfs_domain == HOSTAPD_DFS_REGION_ETSI &&
++	    dfs_etsi_weather(freq, chan_width, cf1, cf2))
++		iface->dfs_cac_ms =
++			hostapd_dfs_is_background_event(iface, freq) ||
++			offchannel_cac ? 3600000 :
++			MAX(iface->dfs_cac_ms, 600000);
+ 	wpa_msg(hapd->msg_ctx, MSG_INFO, DFS_EVENT_CAC_START
+ 		"freq=%d chan=%d chan_offset=%d width=%d seg0=%d "
+ 		"seg1=%d cac_time=%ds%s",

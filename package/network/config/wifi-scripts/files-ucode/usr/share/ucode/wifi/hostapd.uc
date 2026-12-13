@@ -557,6 +557,9 @@ function device_capabilities(config) {
 	/* MT7981/MT7986 expose background radar only for staged zero-wait DFS. */
 	let compatible = fs.readfile(`/sys/class/ieee80211/${config.phy}/device/of_node/compatible`) ?? '';
 	phy_features.mt798x_wmac = !!match(compatible, /mediatek,mt798[16]-wmac/);
+	/* MT7981 checks any block on a dedicated receive path, MT7986 only
+	 * the 80 MHz block next to the one it serves on. */
+	phy_features.mt7981_wmac = !!match(compatible, /mediatek,mt7981-wmac/);
 }
 
 function generate(config) {
@@ -614,6 +617,20 @@ function generate(config) {
 			config.staged_zwdfs_160 = true;
 			config.channel = 36;
 			config.htmode = config.htmode == 'HE160' ? 'HE80' : 'VHT80';
+		} else if (!config.chanlist && phy_features.mt7981_wmac &&
+		           config.htmode in [ 'VHT80', 'HE80', 'VHT160', 'HE160' ] &&
+		           channel >= 100 && channel <= 128 &&
+		           !((channel - 100) % 4)) {
+			/* 100-128: the AP waits on 36-48 until the background
+			 * chain has cleared its block. */
+			append('enable_staged_zwdfs', 1);
+			append('staged_zwdfs_channel', channel);
+			if (config.htmode in [ 'VHT160', 'HE160' ]) {
+				append('staged_zwdfs_width', 160);
+				config.staged_zwdfs_160 = true;
+				config.htmode = config.htmode == 'HE160' ? 'HE80' : 'VHT80';
+			}
+			config.channel = 36;
 		}
 	}
 
