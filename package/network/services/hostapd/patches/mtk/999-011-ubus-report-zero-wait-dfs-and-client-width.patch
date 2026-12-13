@@ -1,0 +1,172 @@
+Subject: [PATCH] hostapd: report the zero-wait DFS state and client widths on ubus
+
+With staged zero-wait DFS the AP serves at 80 MHz for minutes, or for
+an hour in the weather radar band, before it widens to the configured
+160 MHz. Nothing outside the log told the user why.
+
+Add to get_status the operating width, chan_width in MHz, and to its
+dfs table the background CAC in progress, with the channels it checks
+and the seconds left, and the channel and width the staged AP aims at.
+
+Add to get_clients max_width, the widest channel the station supports
+in the band of the BSS, from its HE capabilities, else its VHT ones
+(with extended NSS BW support), else its HT ones. The rate of the last
+frame does not tell whether a station at 80 MHz could do 160 MHz.
+
+---
+--- a/src/ap/hostapd.h
++++ b/src/ap/hostapd.h
+@@ -854,6 +854,11 @@ struct hostapd_iface {
+ 		unsigned int temp_ch:1;
+ 		/* CAC started on radar offchain */
+ 		unsigned int cac_started:1;
++		/* Running background CAC, for the status report */
++		struct os_reltime cac_start;
++		unsigned int cac_ms;
++		int cac_cf1;
++		int cac_width;
+ 	} radar_background;
+ 
+ 	u16 hw_flags;
+--- a/src/ap/dfs.c
++++ b/src/ap/dfs.c
+@@ -2358,6 +2358,13 @@ int hostapd_dfs_start_cac(struct hostapd
+ 		 offchannel_cac) ?
+ 		" (background)" : "");
+ 
++	if (hostapd_dfs_is_background_event(iface, freq) || offchannel_cac) {
++		iface->radar_background.cac_ms = iface->dfs_cac_ms;
++		iface->radar_background.cac_cf1 = cf1;
++		iface->radar_background.cac_width =
++			channel_width_to_int(chan_width);
++		os_get_reltime(&iface->radar_background.cac_start);
++	}
+ 	os_get_reltime(&iface->dfs_cac_start);
+ 	return 0;
+ }
+--- a/src/ap/ubus.c
++++ b/src/ap/ubus.c
+@@ -461,6 +461,41 @@ hostapd_ubus_sta_security_add(struct sta
+ 	blobmsg_close_table(&b, security);
+ }
+ 
++/* The widest channel the station supports in the band of the BSS */
++static int
++hostapd_ubus_sta_max_width(struct hostapd_data *hapd, struct sta_info *sta)
++{
++	bool band_5g = hapd->iface->current_mode &&
++		hapd->iface->current_mode->mode == HOSTAPD_MODE_IEEE80211A;
++	u8 set;
++
++	if ((sta->flags & WLAN_STA_HE) && sta->he_capab) {
++		set = sta->he_capab->he_phy_capab_info[
++			HE_PHYCAP_CHANNEL_WIDTH_SET_IDX];
++		if (!band_5g)
++			return set & HE_PHYCAP_CHANNEL_WIDTH_SET_40MHZ_IN_2G ?
++				40 : 20;
++		if (set & (HE_PHYCAP_CHANNEL_WIDTH_SET_160MHZ_IN_5G |
++			   HE_PHYCAP_CHANNEL_WIDTH_SET_80PLUS80MHZ_IN_5G))
++			return 160;
++		return set & HE_PHYCAP_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G ?
++			80 : 20;
++	}
++
++	/* Extended NSS BW support gives 160 MHz at a reduced NSS */
++	if (band_5g && (sta->flags & WLAN_STA_VHT) && sta->vht_capabilities)
++		return le_to_host32(sta->vht_capabilities->vht_capabilities_info) &
++			(VHT_CAP_SUPP_CHAN_WIDTH_MASK |
++			 VHT_CAP_EXTENDED_NSS_BW_SUPPORT_MASK) ? 160 : 80;
++
++	if ((sta->flags & WLAN_STA_HT) && sta->ht_capabilities &&
++	    (le_to_host16(sta->ht_capabilities->ht_capabilities_info) &
++	     HT_CAP_INFO_SUPP_CHANNEL_WIDTH_SET))
++		return 40;
++
++	return 20;
++}
++
+ /* A non-AP MLD is listed once, with the station of its association link. */
+ static void
+ hostapd_bss_clients_add(struct hostapd_data *hapd)
+@@ -518,6 +553,8 @@ hostapd_bss_clients_add(struct hostapd_d
+ 		blobmsg_close_array(&b, r);
+ 
+ 		blobmsg_add_u32(&b, "aid", sta->aid);
++		blobmsg_add_u32(&b, "max_width",
++				hostapd_ubus_sta_max_width(hapd, sta));
+ #ifdef CONFIG_TAXONOMY
+ 		r = blobmsg_alloc_string_buffer(&b, "signature", 1024);
+ 		if (retrieve_sta_taxonomy(hapd, sta, r, 1024) > 0)
+@@ -712,6 +749,56 @@ hostapd_bss_status_links_add(struct ubus
+ #endif /* CONFIG_IEEE80211BE */
+ }
+ 
++static int hostapd_ubus_oper_width(struct hostapd_config *conf)
++{
++	switch (hostapd_get_oper_chwidth(conf)) {
++	case CONF_OPER_CHWIDTH_80MHZ:
++		return 80;
++	case CONF_OPER_CHWIDTH_160MHZ:
++	case CONF_OPER_CHWIDTH_80P80MHZ:
++		return 160;
++	case CONF_OPER_CHWIDTH_320MHZ:
++		return 320;
++	default:
++		return conf->secondary_channel ? 40 : 20;
++	}
++}
++
++static void hostapd_ubus_add_zwdfs(struct hostapd_data *hapd)
++{
++	struct hostapd_iface *iface = hapd->iface;
++	unsigned int secs = iface->radar_background.cac_ms / 1000;
++	int half = iface->radar_background.cac_width / 2;
++	int cf1 = iface->radar_background.cac_cf1;
++	struct os_reltime age;
++
++	if (iface->radar_background.channel > 0 &&
++	    iface->radar_background.cac_started && secs) {
++		if (half < 10)
++			half = 10;
++		os_reltime_age(&iface->radar_background.cac_start, &age);
++		blobmsg_add_u8(&b, "background_cac_active", 1);
++		blobmsg_add_u32(&b, "background_first_channel",
++				(cf1 - half + 10 - 5000) / 5);
++		blobmsg_add_u32(&b, "background_last_channel",
++				(cf1 + half - 10 - 5000) / 5);
++		blobmsg_add_u32(&b, "background_cac_seconds", secs);
++		blobmsg_add_u32(&b, "background_cac_seconds_left",
++				age.sec < secs ? secs - age.sec : 0);
++	} else {
++		blobmsg_add_u8(&b, "background_cac_active", 0);
++	}
++
++	if (hapd->iconf->enable_staged_zwdfs &&
++	    hapd->iconf->staged_zwdfs_channel > 0) {
++		blobmsg_add_u32(&b, "staged_channel",
++				hapd->iconf->staged_zwdfs_channel);
++		blobmsg_add_u32(&b, "staged_width",
++				hapd->iconf->staged_zwdfs_width == 160 ?
++				160 : 80);
++	}
++}
++
+ static int
+ hostapd_bss_get_status(struct ubus_context *ctx, struct ubus_object *obj,
+ 		       struct ubus_request_data *req, const char *method,
+@@ -745,6 +832,7 @@ hostapd_bss_get_status(struct ubus_conte
+ 	blobmsg_add_u32(&b, "freq", hapd->iface->freq);
+ 	blobmsg_add_u32(&b, "channel", channel);
+ 	blobmsg_add_u32(&b, "op_class", op_class);
++	blobmsg_add_u32(&b, "chan_width", hostapd_ubus_oper_width(hapd->iconf));
+ 	blobmsg_add_u32(&b, "beacon_interval", hapd->iconf->beacon_int);
+ 	hostapd_bss_color_add(hapd);
+ 	hostapd_spr_add(hapd);
+@@ -779,6 +867,7 @@ hostapd_bss_get_status(struct ubus_conte
+ 	os_reltime_age(&hapd->iface->dfs_cac_start, &now);
+ 	blobmsg_add_u32(&b, "cac_seconds_left",
+ 			hapd->iface->cac_started ? hapd->iface->dfs_cac_ms / 1000 - now.sec : 0);
++	hostapd_ubus_add_zwdfs(hapd);
+ 	blobmsg_close_table(&b, dfs_table);
+ 
+ 	ubus_send_reply(ctx, req, b.head);
