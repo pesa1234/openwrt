@@ -1,0 +1,72 @@
+Subject: [PATCH] hostapd: let the channel switch of a staged AP settle
+
+The background CAC of the upper block starts right after the channel
+switch of the AP into 100-112: on MT7981 the firmware then tunes its
+dedicated radar receiver while it still calibrates the new channel of
+the AP. The MediaTek driver for this chip waits before it tunes the
+dedicated receiver after a switch of the AP: 3 seconds, 2 seconds after
+a radar, "after calibration is done". In tests, an mt76 change to the
+work streams of the background CAC left the receiver of the AP deaf
+when the CAC started within 2 seconds of the switch, and not when it
+started a minute later.
+
+Run the step that follows a channel switch of the upper block 3 seconds
+later, as the MediaTek driver does. The AP is on a channel that is
+available or needs no CAC meanwhile.
+---
+--- a/src/ap/dfs.c
++++ b/src/ap/dfs.c
+@@ -370,6 +370,7 @@
+ hostapd_dfs_start_channel_switch_background(struct hostapd_iface *iface);
+ 
+ #define STAGED_ZWDFS_RETRY_SEC 30
++#define STAGED_ZWDFS_SETTLE_SEC 3
+ 
+ 
+ static void hostapd_dfs_staged_cac_retry(void *eloop_ctx, void *timeout_ctx)
+@@ -432,6 +433,24 @@
+ }
+ 
+ 
++/*
++ * The next step of the upper block after a channel switch. Let the firmware
++ * calibrate the new channel of the AP before the background CAC tunes the
++ * dedicated receiver of MT7981, as the MediaTek driver does.
++ */
++void hostapd_dfs_staged_cac_after_switch(struct hostapd_iface *iface)
++{
++	if (!dfs_staged_upper(iface)) {
++		hostapd_dfs_start_staged_cac(iface);
++		return;
++	}
++
++	eloop_cancel_timeout(hostapd_dfs_staged_cac_retry, iface, NULL);
++	eloop_register_timeout(STAGED_ZWDFS_SETTLE_SEC, 0,
++			       hostapd_dfs_staged_cac_retry, iface, NULL);
++}
++
++
+ void hostapd_dfs_staged_cac_deinit(struct hostapd_iface *iface)
+ {
+ 	eloop_cancel_timeout(hostapd_dfs_staged_cac_retry, iface, NULL);
+--- a/src/ap/dfs.h
++++ b/src/ap/dfs.h
+@@ -12,6 +12,7 @@
+ int hostapd_handle_dfs(struct hostapd_iface *iface);
+ void hostapd_dfs_start_staged_cac(struct hostapd_iface *iface);
+ void hostapd_dfs_staged_cac_deinit(struct hostapd_iface *iface);
++void hostapd_dfs_staged_cac_after_switch(struct hostapd_iface *iface);
+ const char * hostapd_dfs_staged_blocked(struct hostapd_iface *iface);
+ int hostapd_dfs_staged_fallback(struct hostapd_iface *iface, int *width,
+ 				bool *ready);
+--- a/src/ap/drv_callbacks.c
++++ b/src/ap/drv_callbacks.c
+@@ -1487,7 +1487,7 @@
+ 	}
+ 
+ 	if (hapd == hapd->iface->bss[0])
+-		hostapd_dfs_start_staged_cac(hapd->iface);
++		hostapd_dfs_staged_cac_after_switch(hapd->iface);
+ 
+ 	for (i = 0; i < hapd->iface->num_bss; i++)
+ 		hostapd_neighbor_set_own_report(hapd->iface->bss[i]);
