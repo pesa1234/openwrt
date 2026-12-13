@@ -1,10 +1,27 @@
---- a/src/ap/drv_callbacks.c
-+++ b/src/ap/drv_callbacks.c
-@@ -1416,7 +1416,6 @@ void hostapd_event_ch_switch(struct host
- 	hapd->iconf->punct_bitmap = punct_bitmap;
- #endif /* CONFIG_IEEE80211BE */
- 	if (hapd->iconf->ieee80211ac) {
--		hapd->iconf->vht_capab &= ~VHT_CAP_SUPP_CHAN_WIDTH_MASK;
- 		if (chwidth == CONF_OPER_CHWIDTH_160MHZ)
- 			hapd->iconf->vht_capab |=
- 				VHT_CAP_SUPP_CHAN_WIDTH_160MHZ;
+From: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
+Subject: [PATCH] hostapd: mtk: avoid clearing vht 160 support during
+ downgrading bw
+
+Avoid clearing BW160 support in VHT capabilities when downgrading bandwidth
+via channel switch. Otherwise, the STA will store the incorrect VHT
+capabilities of its connected AP, which leads to a VHT capabilities unsync
+issue. In this case, the STA will not be able to follow the AP to switch
+from BW80 back to BW160, since the VHT capabilities of the AP stored by the
+STA indicate that BW160 is not supported.
+
+Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
+[rebased on 157-AP-apply-the-160-MHz-VHT-capabilities-at-the-end-of-a-
+ channel-switch.patch: keep the 160 MHz capabilities of the configuration
+ at an operating width below 160 MHz in hostapd_set_vht_capab_160()]
+---
+--- a/src/ap/ap_config.h
++++ b/src/ap/ap_config.h
+@@ -1535,6 +1535,8 @@ hostapd_set_vht_capab_160(struct hostapd
+ 	else if (oper_chwidth == CONF_OPER_CHWIDTH_80P80MHZ)
+ 		conf->vht_capab |= short_gi |
+ 			VHT_CAP_SUPP_CHAN_WIDTH_160_80PLUS80MHZ;
++	else
++		conf->vht_capab |= conf->vht_capab_160;
+ }
+ 
+ static inline u8
