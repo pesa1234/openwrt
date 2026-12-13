@@ -1248,7 +1248,6 @@ runtime_aql()
 advanced_runtime_setup()
 {
 	smp_mt76
-	enable_HQoS
 	cake_mq_setup
 
 	# At boot advanced_early_setup has applied these already.
@@ -1259,22 +1258,6 @@ advanced_runtime_setup()
 	wifi_aql_setup
 	sqm_flow_offloading_setup
 	eth_rx_setup
-}
-
-enable_HQoS()
-{
-	FILE="/sbin/mtkhnat"
-	if [ -e "$FILE" ]; then
-		mtkutil_enable=$(uci get mtkhnat.global.enable 2>/dev/null  || echo "x")
-		hqos_enable=$(uci get mtkhnat.global.hqos 2>/dev/null  || echo "x")
-		if [ $mtkutil_enable == 1 ]; then
-			if [ $hqos_enable == 1 ]; then
-				/sbin/mtkhnat
-				logger -s "smp_affinity: mtkhnat_util is enabled and active"
-			fi
-		fi
-	fi
-	
 }
 
 cake_mq_setup()
