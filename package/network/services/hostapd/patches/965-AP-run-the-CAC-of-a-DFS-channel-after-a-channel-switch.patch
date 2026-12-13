@@ -58,7 +58,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 +++ b/src/ap/beacon.c
 @@ -691,6 +691,12 @@ static u8 * hostapd_eid_max_cs_time(stru
  	 */
- 	switch_time = USEC_TO_TU(1000 * 1000) + 2 * hapd->iconf->beacon_int;
+ 	switch_time = USEC_TO_TU(2 * 1000 * 1000) + 2 * hapd->iconf->beacon_int;
  
 +	/* The first Beacon frame on a DFS channel follows the CAC that the
 +	 * driver runs after the switch */
@@ -278,14 +278,14 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  #endif /* DFS_H */
 --- a/src/ap/drv_callbacks.c
 +++ b/src/ap/drv_callbacks.c
-@@ -1459,6 +1459,8 @@ void hostapd_event_ch_switch(struct host
+@@ -1452,6 +1452,8 @@ void hostapd_event_ch_switch(struct host
  		wpa_msg(hapd->msg_ctx, MSG_INFO, AP_CSA_FINISHED
  			"freq=%d dfs=%d", freq, is_dfs);
  		hostapd_ubus_notify_csa(hapd, freq);
 +		if (!hostapd_csa_in_progress(hapd->iface))
 +			hapd->iface->csa_cac = 0;
  #ifdef CONFIG_IEEE80211AX
- 		hostapd_postponed_switches_start(hapd->iface->interfaces);
+ 		hostapd_postponed_switches_start(hapd->iface);
  #endif /* CONFIG_IEEE80211AX */
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c

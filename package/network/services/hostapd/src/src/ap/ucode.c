@@ -301,8 +301,8 @@ __uc_hostapd_bss_stop(struct hostapd_data *hapd)
 	if (!hapd->started)
 		return 0;
 
-	/* The BSS would start again on the channel that the set leaves */
-	if (tx_bss != hapd && tx_bss->csa_in_progress)
+	/* The BSS would start again on the channel that the switch leaves */
+	if (hapd->csa_in_progress || tx_bss->csa_in_progress)
 		return -1;
 
 	if (hostapd_mbssid_profile_drop(hapd))
@@ -325,7 +325,7 @@ __uc_hostapd_bss_stop(struct hostapd_data *hapd)
 
 	hostapd_free_hapd_data(hapd);
 #if defined(NEED_AP_MLME) && defined(CONFIG_IEEE80211AX)
-	hostapd_postponed_switches_start(iface->interfaces);
+	hostapd_postponed_switches_start(iface);
 #endif
 	return 0;
 }
@@ -975,11 +975,17 @@ uc_hostapd_iface_switch_channel(uc_vm_t *vm, size_t nargs)
 		csa.freq_params.center_freq1 = intval;
 	if ((intval = ucv_int64_get(ucv_object_get(info, "center_freq2", NULL))) && !errno)
 		csa.freq_params.center_freq2 = intval;
+	if (csa.freq_params.bandwidth == 20 && !csa.freq_params.center_freq1)
+		csa.freq_params.center_freq1 = csa.freq_params.freq;
 
 	/* mac80211 completes the switch only if every BSS of the radio
 	 * takes part */
 	for (i = 0; i < iface->num_bss && !ret; i++)
 		ret = hostapd_switch_channel(iface->bss[i], &csa);
+
+	intval = ucv_int64_get(ucv_object_get(info, "vht_capab_160", NULL));
+	if (!ret && !errno)
+		conf->vht_capab_160 = intval & VHT_CAP_160MHZ;
 
 	return ucv_boolean_new(!ret);
 }
