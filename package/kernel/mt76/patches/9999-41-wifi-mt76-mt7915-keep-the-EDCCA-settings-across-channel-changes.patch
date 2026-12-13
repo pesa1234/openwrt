@@ -15,17 +15,81 @@ change: the mode and compensation before the switch, in place of the
 reset, and the thresholds after it. With nothing set by hostapd the
 firmware still gets auto with no compensation.
 
+Going back to the firmware's thresholds took a reboot: with them
+hostapd sends no thresholds, and the firmware keeps the ones set
+before, BW20 even across a channel switch. On an MT7986 the 2.4 GHz
+radio still read -60 dBm on BW20 after a switch from -60/-62/-59 to
+the firmware's thresholds and a Wi-Fi restart, where the firmware's
+own value is -65. The firmware has no command to restore them, so
+read them before hostapd first changes them and put them back when
+the radio stops, forgetting what hostapd set: a Wi-Fi restart then
+applies a change in either direction. Not on suspend, as hostapd does
+not send its settings again on resume.
+
 ---
- mt7915/main.c   | 16 +++++++++++++---
- mt7915/mt7915.h | 13 +++++++++++++
- mt7915/vendor.c | 13 +++++++++++++
- 3 files changed, 39 insertions(+), 3 deletions(-)
+ mt7915/main.c   | 55 ++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ mt7915/mt7915.h | 17 +++++++++++++++++
+ mt7915/vendor.c | 26 ++++++++++++++++++++++++++
+ 3 files changed, 95 insertions(+), 3 deletions(-)
 
 diff --git a/mt7915/main.c b/mt7915/main.c
-index a5df54c..fae3418 100644
+index a5df54c..708fb27 100644
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -612,12 +612,22 @@ static int mt7915_config(struct ieee80211_hw *hw, int radio_idx,
+@@ -130,6 +130,39 @@ static int mt7915_start(struct ieee80211_hw *hw)
+ 	return ret;
+ }
+ 
++/* hostapd sends its EDCCA settings again when the radio starts, and with
++ * the firmware's thresholds (auto) it sends none: put back the values
++ * the firmware had before hostapd changed them, which it would otherwise
++ * keep until the next reboot.
++ */
++static void mt7915_edcca_reset(struct mt7915_phy *phy)
++{
++	struct mt7915_dev *dev = phy->dev;
++	u8 thres[ARRAY_SIZE(phy->edcca.thres)];
++	int i, ret;
++
++	if (phy->edcca.thres_set && phy->edcca.def_set) {
++		for (i = 0; i < ARRAY_SIZE(thres); i++)
++			thres[i] = phy->edcca.thres[i] == 0x7f ?
++				   0x7f : phy->edcca.def_thres[i];
++
++		ret = mt7915_mcu_set_edcca(phy, EDCCA_CTRL_SET_THERS, thres, 0);
++		if (ret)
++			dev_warn(dev->mt76.dev,
++				 "failed to restore the EDCCA thresholds: %d\n",
++				 ret);
++		else
++			dev_info(dev->mt76.dev,
++				 "EDCCA thresholds back to the firmware's: BW20=%d BW40=%d BW80=%d\n",
++				 (s8)phy->edcca.def_thres[0],
++				 (s8)phy->edcca.def_thres[1],
++				 (s8)phy->edcca.def_thres[2]);
++	}
++
++	phy->edcca.set = false;
++	phy->edcca.thres_set = false;
++}
++
+ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ {
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+@@ -161,6 +194,12 @@ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ 		}
+ 	}
+ 
++	/* Not on suspend: mac80211 brings the radio back with its own
++	 * settings, and hostapd does not send them again.
++	 */
++	if (!suspend)
++		mt7915_edcca_reset(phy);
++
+ 	if (phy != &dev->phy) {
+ 		mt76_connac_mcu_set_pm(&dev->mt76, phy->mt76->band_idx, 1);
+ 		mt7915_mcu_set_mac(dev, phy->mt76->band_idx, false, false);
+@@ -612,12 +651,22 @@ static int mt7915_config(struct ieee80211_hw *hw, int radio_idx,
  			mutex_unlock(&dev->mt76.mutex);
  		}
  #endif
@@ -52,10 +116,10 @@ index a5df54c..fae3418 100644
  
  	if (changed & (IEEE80211_CONF_CHANGE_POWER |
 diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
-index 52d52ae..ff62363 100644
+index 52d52ae..d3ee048 100644
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
-@@ -391,6 +391,19 @@ struct mt7915_phy {
+@@ -391,6 +391,23 @@ struct mt7915_phy {
  	struct mt7915_air_monitor_ctrl amnt_ctrl;
  #endif
  	struct mt7915_scs_ctrl scs_ctrl;
@@ -63,7 +127,9 @@ index 52d52ae..ff62363 100644
 +	/* The EDCCA settings hostapd set. On a channel change they are
 +	 * sent again: mt7915_config() used to put the firmware back to
 +	 * auto with no compensation, and the firmware's switch rewrites
-+	 * the BW40 and BW80 thresholds.
++	 * the BW40 and BW80 thresholds. def_thres holds the firmware's
++	 * own thresholds, read before the first change, which go back
++	 * when the radio stops.
 +	 */
 +	struct {
 +		bool set;
@@ -71,12 +137,14 @@ index 52d52ae..ff62363 100644
 +		s8 compensation;
 +		bool thres_set;
 +		u8 thres[3];
++		bool def_set;
++		u8 def_thres[3];
 +	} edcca;
  };
  
  #ifdef MTK_DEBUG
 diff --git a/mt7915/vendor.c b/mt7915/vendor.c
-index 7ffc625..3379865 100644
+index 7ffc625..81c5741 100644
 --- a/mt7915/vendor.c
 +++ b/mt7915/vendor.c
 @@ -1450,6 +1450,7 @@ static int mt7915_vendor_edcca_ctrl(struct wiphy *wiphy,
@@ -97,7 +165,27 @@ index 7ffc625..3379865 100644
  		dev_info(phy->dev->mt76.dev,
  			 "EDCCA enable request accepted by driver: mode=%s compensation=%d\n",
  			 edcca_value[0] ? "auto" : "force-disable",
-@@ -1503,6 +1507,15 @@ static int mt7915_vendor_edcca_ctrl(struct wiphy *wiphy,
+@@ -1496,6 +1500,19 @@ static int mt7915_vendor_edcca_ctrl(struct wiphy *wiphy,
+ 			nla_get_u8(tb[MTK_VENDOR_ATTR_EDCCA_CTRL_SEC40_VAL]);
+ 		edcca_value[2] =
+ 			nla_get_u8(tb[MTK_VENDOR_ATTR_EDCCA_CTRL_SEC80_VAL]);
++		/* The firmware has no command to go back to its own
++		 * thresholds: read them before they are first changed.
++		 */
++		if (!phy->edcca.def_set) {
++			s8 def[EDCCA_THRES_NUM];
++
++			if (!mt7915_mcu_get_edcca(phy, EDCCA_CTRL_GET_THERS,
++						  def)) {
++				memcpy(phy->edcca.def_thres, def,
++				       sizeof(phy->edcca.def_thres));
++				phy->edcca.def_set = true;
++			}
++		}
+ 		err = mt7915_mcu_set_edcca(phy, edcca_mode, edcca_value,
+ 					   edcca_compensation);
+ 		if (err) {
+@@ -1503,6 +1520,15 @@ static int mt7915_vendor_edcca_ctrl(struct wiphy *wiphy,
  				"EDCCA threshold request failed: ret=%d\n", err);
  			return err;
  		}
