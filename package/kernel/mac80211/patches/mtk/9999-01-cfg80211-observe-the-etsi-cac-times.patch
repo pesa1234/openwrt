@@ -1,0 +1,122 @@
+Subject: [PATCH] cfg80211: observe the ETSI CAC times off-channel and for
+ weather radar channels
+
+ETSI EN 301 893 sets the Channel Availability Check of a channel whose
+nominal bandwidth falls completely or partly within 5600-5650 MHz, where
+weather radars operate, to 10 minutes, and an Off-Channel CAC to at least
+6 minutes, or at least 1 hour within 5600-5650 MHz. The regulatory
+database gives no CAC time for these channels, so cfg80211 used the
+60-second default for all of them, also for a background CAC.
+
+Give the ETSI weather radar channels a CAC time of 10 minutes where their
+regulatory rules are applied, so that every CAC on them, and the
+dfs_cac_ms reported to userspace, follows it. Make a background CAC in an
+ETSI regulatory domain last at least 6 minutes, and at least 1 hour where
+its channel reaches into 5600-5650 MHz.
+
+---
+--- a/net/wireless/reg.c
++++ b/net/wireless/reg.c
+@@ -1931,6 +1931,27 @@ static void handle_channel_adjacent_rule
+  * is always 20 MHz for each individual channel (HT40 uses 20 MHz
+  * per channel, the primary and the extension channel).
+  */
++/*
++ * ETSI EN 301 893: the Channel Availability Check of a channel whose nominal
++ * bandwidth falls completely or partly within 5600-5650 MHz, where weather
++ * radars operate, lasts 10 minutes rather than 1.
++ */
++static void reg_etsi_weather_cac(struct wiphy *wiphy,
++				 struct ieee80211_channel *chan)
++{
++	const struct ieee80211_regdomain *regd = reg_get_regdomain(wiphy);
++	u32 freq = ieee80211_channel_to_khz(chan);
++
++	if (!regd || regd->dfs_region != NL80211_DFS_ETSI ||
++	    !(chan->flags & IEEE80211_CHAN_RADAR))
++		return;
++
++	if (freq - MHZ_TO_KHZ(10) < MHZ_TO_KHZ(CFG80211_ETSI_WEATHER_END) &&
++	    freq + MHZ_TO_KHZ(10) > MHZ_TO_KHZ(CFG80211_ETSI_WEATHER_START))
++		chan->dfs_cac_ms = max_t(unsigned int, chan->dfs_cac_ms,
++					 CFG80211_ETSI_WEATHER_CAC_MS);
++}
++
+ static void handle_channel(struct wiphy *wiphy,
+ 			   enum nl80211_reg_initiator initiator,
+ 			   struct ieee80211_channel *chan)
+@@ -1979,6 +2000,7 @@ static void handle_channel(struct wiphy
+ 						      flags, lr, request_wiphy,
+ 						      rrule1, rrule2,
+ 						      &comb_range);
++			reg_etsi_weather_cac(wiphy, chan);
+ 			return;
+ 		}
+ 
+@@ -2013,6 +2035,7 @@ disable_chan:
+ 
+ 	handle_channel_single_rule(wiphy, initiator, chan, flags, lr,
+ 				   request_wiphy, rrule);
++	reg_etsi_weather_cac(wiphy, chan);
+ }
+ 
+ static void handle_band(struct wiphy *wiphy,
+--- a/net/wireless/chan.c
++++ b/net/wireless/chan.c
+@@ -1368,6 +1368,19 @@ static bool cfg80211_chandef_dfs_availab
+ 	return true;
+ }
+ 
++bool cfg80211_chandef_etsi_weather(const struct cfg80211_chan_def *chandef)
++{
++	for_each_subchan(chandef, freq, cf) {
++		if (freq - MHZ_TO_KHZ(10) <
++			MHZ_TO_KHZ(CFG80211_ETSI_WEATHER_END) &&
++		    freq + MHZ_TO_KHZ(10) >
++			MHZ_TO_KHZ(CFG80211_ETSI_WEATHER_START))
++			return true;
++	}
++
++	return false;
++}
++
+ unsigned int
+ cfg80211_chandef_dfs_cac_time(struct wiphy *wiphy,
+ 			      const struct cfg80211_chan_def *chandef)
+--- a/net/wireless/core.h
++++ b/net/wireless/core.h
+@@ -485,6 +485,15 @@ extern struct work_struct cfg80211_disco
+ #define NL80211_BSS_USE_FOR_ALL	(NL80211_BSS_USE_FOR_NORMAL | \
+ 				 NL80211_BSS_USE_FOR_MLD_LINK)
+ 
++/* ETSI EN 301 893 weather radar band and its CAC times */
++#define CFG80211_ETSI_WEATHER_START		5600
++#define CFG80211_ETSI_WEATHER_END		5650
++#define CFG80211_ETSI_WEATHER_CAC_MS		600000U
++#define CFG80211_ETSI_OFFCHAN_CAC_MS		360000U
++#define CFG80211_ETSI_WEATHER_OFFCHAN_CAC_MS	3600000U
++
++bool cfg80211_chandef_etsi_weather(const struct cfg80211_chan_def *chandef);
++
+ void cfg80211_set_dfs_state(struct wiphy *wiphy,
+ 			    const struct cfg80211_chan_def *chandef,
+ 			    enum nl80211_dfs_state dfs_state);
+--- a/net/wireless/mlme.c
++++ b/net/wireless/mlme.c
+@@ -1373,6 +1373,16 @@ cfg80211_start_background_radar_detectio
+ 	cac_time_ms = cfg80211_chandef_dfs_cac_time(&rdev->wiphy, chandef);
+ 	if (!cac_time_ms)
+ 		cac_time_ms = IEEE80211_DFS_MIN_CAC_TIME_MS;
++	/*
++	 * ETSI EN 301 893: an Off-Channel CAC lasts at least 6 minutes, and
++	 * at least 1 hour where the channel reaches into 5600-5650 MHz.
++	 */
++	if (reg_get_dfs_region(&rdev->wiphy) == NL80211_DFS_ETSI) {
++		cac_time_ms = max(cac_time_ms, CFG80211_ETSI_OFFCHAN_CAC_MS);
++		if (cfg80211_chandef_etsi_weather(chandef))
++			cac_time_ms = max(cac_time_ms,
++					  CFG80211_ETSI_WEATHER_OFFCHAN_CAC_MS);
++	}
+ 
+ 	rdev->background_radar_chandef = *chandef;
+ 	rdev->background_radar_wdev = wdev; /* Get offchain ownership */
