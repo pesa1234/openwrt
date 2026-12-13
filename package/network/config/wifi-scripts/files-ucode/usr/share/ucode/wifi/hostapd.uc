@@ -628,9 +628,20 @@ function generate(config) {
 			if (config.zero_wait_dfs_fallback == 'upper')
 				append('staged_zwdfs_fallback', 'upper');
 			if (config.htmode in [ 'VHT160', 'HE160' ]) {
+				/* Pause 160 MHz after repeated radars on the way
+				 * to it; hours in UCI, seconds in hostapd. */
+				let hold = integer_or_default(config.zero_wait_dfs_hold_radars, 0, 8, 2);
+
 				append('staged_zwdfs_width', 160);
 				config.staged_zwdfs_160 = true;
 				config.htmode = config.htmode == 'HE160' ? 'HE80' : 'VHT80';
+				if (hold > 0) {
+					append('staged_zwdfs_hold_radars', hold);
+					append('staged_zwdfs_hold_window',
+					       integer_or_default(config.zero_wait_dfs_hold_window, 1, 168, 6) * 3600);
+					append('staged_zwdfs_hold_time',
+					       integer_or_default(config.zero_wait_dfs_hold_time, 1, 168, 24) * 3600);
+				}
 			}
 			config.channel = 36;
 		}

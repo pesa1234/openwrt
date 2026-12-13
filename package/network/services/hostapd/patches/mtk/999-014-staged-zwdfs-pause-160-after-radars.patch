@@ -1,0 +1,318 @@
+Subject: [PATCH] hostapd: pause 160 MHz of a staged AP of 100-128 after radars
+
+Near a weather radar, the background CAC of 116-128 and the AP at 160
+MHz meet radar again and again: four times in about four hours here,
+each followed by a channel switch, the 30-minute NOP and another CAC of
+one hour.
+
+Add staged_zwdfs_hold_radars, staged_zwdfs_hold_window and
+staged_zwdfs_hold_time. After hold_radars radars at 160 MHz or in the
+background CAC of 116-128 within hold_window seconds, the AP stays at
+80 MHz on 100-112 for hold_time seconds, then tries 160 MHz again.
+Radars on 100-112 at 80 MHz and on the fallback do not count. The pause
+only keeps the AP off channels it could use, while CAC and NOP stay as
+they are, so it fits the rules of any country. hold_radars 0, the
+default, turns it off; the window defaults to 6 hours and the pause to
+24.
+
+The count and the pause outlive a restart of the interface. Report them
+on ubus.
+---
+--- a/src/ap/ap_config.c
++++ b/src/ap/ap_config.c
+@@ -325,6 +325,8 @@
+ 
+ 	conf->rssi_reject_assoc_rssi = 0;
+ 	conf->rssi_reject_assoc_timeout = 30;
++	conf->staged_zwdfs_hold_window = 6 * 3600;
++	conf->staged_zwdfs_hold_time = 24 * 3600;
+ 
+ #ifdef CONFIG_AIRTIME_POLICY
+ 	conf->airtime_update_interval = AIRTIME_DEFAULT_UPDATE_INTERVAL;
+--- a/src/ap/ap_config.h
++++ b/src/ap/ap_config.h
+@@ -1201,6 +1201,10 @@
+ 	int staged_zwdfs_channel;
+ 	int staged_zwdfs_width;
+ 	int staged_zwdfs_fallback_upper;
++#define STAGED_ZWDFS_HOLD_MAX 8
++	int staged_zwdfs_hold_radars;
++	int staged_zwdfs_hold_window;
++	int staged_zwdfs_hold_time;
+ 	enum {
+ 		LONG_PREAMBLE = 0,
+ 		SHORT_PREAMBLE = 1
+--- a/src/ap/dfs.c
++++ b/src/ap/dfs.c
+@@ -378,9 +378,64 @@
+ }
+ 
+ 
++/*
++ * Radars met on the way to 160 MHz in the upper block: in the background
++ * CAC of 116-128, or at 160 MHz. After staged_zwdfs_hold_radars of them
++ * within staged_zwdfs_hold_window seconds, the AP stays at 80 MHz on
++ * 100-112 for staged_zwdfs_hold_time seconds. The state outlives a restart
++ * of the interface; the upper block is staged on one radio, the 5 GHz band
++ * of an MT7981.
++ */
++static struct os_reltime dfs_staged_radar_time[STAGED_ZWDFS_HOLD_MAX];
++static int dfs_staged_radars;
++static struct os_reltime dfs_staged_hold_end;
++static bool dfs_staged_holding;
++
++
++/* Seconds left of the pause of 160 MHz, 0 when there is none. */
++static int dfs_staged_hold_left(void)
++{
++	struct os_reltime now, left;
++
++	if (!dfs_staged_holding)
++		return 0;
++
++	os_get_reltime(&now);
++	if (!os_reltime_before(&now, &dfs_staged_hold_end)) {
++		dfs_staged_holding = false;
++		return 0;
++	}
++
++	os_reltime_sub(&dfs_staged_hold_end, &now, &left);
++	return left.sec + 1;
++}
++
++
++static void dfs_staged_hold_over(void *eloop_ctx, void *timeout_ctx)
++{
++	struct hostapd_iface *iface = eloop_ctx;
++
++	dfs_staged_holding = false;
++	wpa_printf(MSG_INFO, "Staged ZWDFS: pause of 160 MHz over");
++	hostapd_dfs_start_staged_cac(iface);
++}
++
++
++static void dfs_staged_hold_timer(struct hostapd_iface *iface)
++{
++	int left = dfs_staged_hold_left();
++
++	eloop_cancel_timeout(dfs_staged_hold_over, iface, NULL);
++	if (left)
++		eloop_register_timeout(left, 0, dfs_staged_hold_over, iface,
++				       NULL);
++}
++
++
+ void hostapd_dfs_staged_cac_deinit(struct hostapd_iface *iface)
+ {
+ 	eloop_cancel_timeout(hostapd_dfs_staged_cac_retry, iface, NULL);
++	eloop_cancel_timeout(dfs_staged_hold_over, iface, NULL);
+ }
+ 
+ 
+@@ -639,6 +694,81 @@
+ }
+ 
+ 
++static bool
++hostapd_dfs_is_background_event(struct hostapd_iface *iface, int freq);
++
++
++static bool dfs_staged_hold_used(struct hostapd_iface *iface)
++{
++	return iface->conf->staged_zwdfs_hold_radars &&
++		iface->conf->staged_zwdfs_width == 160 &&
++		dfs_staged_upper(iface);
++}
++
++
++/* Radars on the way to 160 MHz within the window, older ones dropped. */
++static int dfs_staged_recent_radars(struct hostapd_iface *iface)
++{
++	struct os_reltime now;
++	int i, n = 0;
++
++	os_get_reltime(&now);
++	for (i = 0; i < dfs_staged_radars; i++)
++		if (!os_reltime_expired(&now, &dfs_staged_radar_time[i],
++					iface->conf->staged_zwdfs_hold_window))
++			dfs_staged_radar_time[n++] = dfs_staged_radar_time[i];
++	dfs_staged_radars = n;
++	return n;
++}
++
++
++/*
++ * Count a radar in the background CAC of 116-128 or at 160 MHz, and pause
++ * 160 MHz once there have been enough of them. A pause only keeps the AP
++ * off channels it could use: CAC and NOP stay as they are.
++ */
++static void dfs_staged_note_radar(struct hostapd_iface *iface, int freq)
++{
++	struct hostapd_config *conf = iface->conf;
++	int n;
++
++	if (!dfs_staged_hold_used(iface))
++		return;
++
++	if (hostapd_dfs_is_background_event(iface, freq) ?
++	    iface->radar_background.channel != 116 :
++	    !dfs_staged_at_target(iface))
++		return;
++
++	n = dfs_staged_recent_radars(iface);
++	if (n == STAGED_ZWDFS_HOLD_MAX) {
++		os_memmove(&dfs_staged_radar_time[0], &dfs_staged_radar_time[1],
++			   (n - 1) * sizeof(dfs_staged_radar_time[0]));
++		n--;
++	}
++	os_get_reltime(&dfs_staged_radar_time[n++]);
++	dfs_staged_radars = n;
++
++	if (n < conf->staged_zwdfs_hold_radars) {
++		wpa_printf(MSG_INFO,
++			   "Staged ZWDFS: radar %d of %d within %d min before 160 MHz pauses",
++			   n, conf->staged_zwdfs_hold_radars,
++			   conf->staged_zwdfs_hold_window / 60);
++		return;
++	}
++
++	wpa_printf(MSG_INFO,
++		   "Staged ZWDFS: %d radars at 160 MHz or in the check of 116-128 within %d min; no 160 MHz for %d min",
++		   n, conf->staged_zwdfs_hold_window / 60,
++		   conf->staged_zwdfs_hold_time / 60);
++	dfs_staged_radars = 0;
++	os_get_reltime(&dfs_staged_hold_end);
++	dfs_staged_hold_end.sec += conf->staged_zwdfs_hold_time;
++	dfs_staged_holding = true;
++	dfs_staged_hold_timer(iface);
++}
++
++
+ /*
+  * One step of the upper block: from 36-48, or from the fallback above the
+  * block, into the 80 MHz half that comes first, or from 100-112 to the whole
+@@ -690,7 +820,7 @@
+ 		new_seg0 = block + 6;
+ 		/* Both halves cleared already: straight to 160 MHz */
+ 		first_idx = dfs_staged_chan_idx(mode, 100);
+-		if (wide && first_idx >= 0 &&
++		if (wide && !dfs_staged_hold_left() && first_idx >= 0 &&
+ 		    dfs_chan_range_available(mode, first_idx, 8,
+ 					     DFS_AVAILABLE)) {
+ 			channel = final_channel;
+@@ -699,6 +829,14 @@
+ 			new_seg0 = 114;
+ 		}
+ 	} else if (wide && width == CONF_OPER_CHWIDTH_80MHZ && seg0 == 106) {
++		/* 160 MHz paused after repeated radars: stay at 80 MHz */
++		if (dfs_staged_hold_left()) {
++			dfs_staged_hold_timer(iface);
++			wpa_printf(MSG_DEBUG,
++				   "Staged ZWDFS: 160 MHz paused for %d s more",
++				   dfs_staged_hold_left());
++			return dfs_staged_check_fallback(iface);
++		}
+ 		block = 116;
+ 		channel = final_channel;
+ 		first = 100;
+@@ -778,6 +916,20 @@
+ }
+ 
+ 
++/*
++ * Pause of 160 MHz for the status report: seconds left, and the radars on
++ * the way to 160 MHz within the window. -1 where no pause is set up.
++ */
++int hostapd_dfs_staged_hold(struct hostapd_iface *iface, int *radars)
++{
++	if (!dfs_staged_hold_used(iface))
++		return -1;
++
++	*radars = dfs_staged_recent_radars(iface);
++	return dfs_staged_hold_left();
++}
++
++
+ int hostapd_dfs_staged_fallback(struct hostapd_iface *iface, int *width,
+ 				bool *ready)
+ {
+@@ -2495,6 +2647,7 @@
+ 	}
+ 
+ 	iface->radar_detected = true;
++	dfs_staged_note_radar(iface, freq);
+ 
+ 	if (hostapd_dfs_background_start_channel_switch(iface, freq)) {
+ 		/* Radar detected while operating, switch the channel. */
+--- a/src/ap/dfs.h
++++ b/src/ap/dfs.h
+@@ -15,6 +15,7 @@
+ const char * hostapd_dfs_staged_blocked(struct hostapd_iface *iface);
+ int hostapd_dfs_staged_fallback(struct hostapd_iface *iface, int *width,
+ 				bool *ready);
++int hostapd_dfs_staged_hold(struct hostapd_iface *iface, int *radars);
+ 
+ int hostapd_dfs_complete_cac(struct hostapd_iface *iface, int success, int freq,
+ 			     int ht_enabled, int chan_offset, int chan_width,
+--- a/src/ap/ubus.c
++++ b/src/ap/ubus.c
+@@ -773,6 +773,7 @@
+ 	int cf1 = iface->radar_background.cac_cf1;
+ 	int fallback, fallback_width = 0;
+ 	bool fallback_ready = false;
++	int hold, radars = 0;
+ 	struct os_reltime age;
+ 	const char *blocked;
+ 
+@@ -813,6 +814,18 @@
+ 		blobmsg_add_u32(&b, "fallback_width", fallback_width);
+ 		blobmsg_add_u8(&b, "fallback_ready", fallback_ready);
+ 	}
++
++	hold = hostapd_dfs_staged_hold(iface, &radars);
++	if (hold >= 0) {
++		blobmsg_add_u32(&b, "hold_radars",
++				hapd->iconf->staged_zwdfs_hold_radars);
++		blobmsg_add_u32(&b, "hold_window",
++				hapd->iconf->staged_zwdfs_hold_window);
++		blobmsg_add_u32(&b, "hold_time",
++				hapd->iconf->staged_zwdfs_hold_time);
++		blobmsg_add_u32(&b, "radars", radars);
++		blobmsg_add_u32(&b, "hold_seconds_left", hold);
++	}
+ }
+ 
+ static int
+--- a/hostapd/config_file.c
++++ b/hostapd/config_file.c
+@@ -3610,6 +3610,30 @@
+ 				   line, pos);
+ 			return 1;
+ 		}
++	} else if (os_strcmp(buf, "staged_zwdfs_hold_radars") == 0) {
++		int val = atoi(pos);
++
++		if (val < 0 || val > STAGED_ZWDFS_HOLD_MAX) {
++			wpa_printf(MSG_ERROR,
++				   "Line %d: invalid staged_zwdfs_hold_radars %d (0-%d)",
++				   line, val, STAGED_ZWDFS_HOLD_MAX);
++			return 1;
++		}
++		conf->staged_zwdfs_hold_radars = val;
++	} else if (os_strcmp(buf, "staged_zwdfs_hold_window") == 0 ||
++		   os_strcmp(buf, "staged_zwdfs_hold_time") == 0) {
++		int val = atoi(pos);
++
++		if (val < 60 || val > 7 * 24 * 3600) {
++			wpa_printf(MSG_ERROR,
++				   "Line %d: invalid %s %d (60-604800 s)",
++				   line, buf, val);
++			return 1;
++		}
++		if (os_strcmp(buf, "staged_zwdfs_hold_window") == 0)
++			conf->staged_zwdfs_hold_window = val;
++		else
++			conf->staged_zwdfs_hold_time = val;
+ 	} else if (os_strcmp(buf, "min_tx_power") == 0) {
+ 		int val = atoi(pos);
+ 

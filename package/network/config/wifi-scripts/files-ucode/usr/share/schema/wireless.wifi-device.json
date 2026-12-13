@@ -192,6 +192,21 @@
 			"enum": [ "lower", "upper" ],
 			"default": "lower"
 		},
+		"zero_wait_dfs_hold_radars": {
+			"description": "For a zero-wait DFS AP of channels 100-128 at 160 MHz: radars at 160 MHz or in the background CAC of 116-128 after which the AP stays at 80 MHz on 100-112 for a while, 0 to 8, 0 turns this off",
+			"type": "number",
+			"default": 2
+		},
+		"zero_wait_dfs_hold_window": {
+			"description": "Hours over which zero_wait_dfs_hold_radars are counted, 1 to 168",
+			"type": "number",
+			"default": 6
+		},
+		"zero_wait_dfs_hold_time": {
+			"description": "Hours for which the AP stays at 80 MHz once zero_wait_dfs_hold_radars have been reached, 1 to 168",
+			"type": "number",
+			"default": 24
+		},
 		"etxbfen": {
 			"description": "Enable explicit transmit beamforming capabilities",
 			"type": "boolean",
