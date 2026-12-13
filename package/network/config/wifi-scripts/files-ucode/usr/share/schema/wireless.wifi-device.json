@@ -186,6 +186,12 @@
 			"type": "boolean",
 			"default": false
 		},
+		"zero_wait_dfs_fallback": {
+			"description": "Where a zero-wait DFS AP of channels 100-128 goes after a radar: lower, non-DFS channel 36, or upper, channel 132 once the background chain has checked it, at 80 MHz where the country allows 132-144 at one power, else at 40 MHz",
+			"type": "string",
+			"enum": [ "lower", "upper" ],
+			"default": "lower"
+		},
 		"etxbfen": {
 			"description": "Enable explicit transmit beamforming capabilities",
 			"type": "boolean",

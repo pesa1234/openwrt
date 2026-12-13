@@ -625,6 +625,8 @@ function generate(config) {
 			 * chain has cleared its block. */
 			append('enable_staged_zwdfs', 1);
 			append('staged_zwdfs_channel', channel);
+			if (config.zero_wait_dfs_fallback == 'upper')
+				append('staged_zwdfs_fallback', 'upper');
 			if (config.htmode in [ 'VHT160', 'HE160' ]) {
 				append('staged_zwdfs_width', 160);
 				config.staged_zwdfs_160 = true;

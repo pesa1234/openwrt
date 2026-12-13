@@ -1,0 +1,517 @@
+Subject: [PATCH] hostapd: let a staged AP of 100-128 fall back above the block
+
+With staged zero-wait DFS on 100-128, a radar on the block sent the AP
+back to non-DFS 36-48 at 80 MHz. There it shares the channels of a
+second AP on 36-64 for the 30-minute NOP of the block and the CAC that
+follows, at least 36 minutes in an ETSI country.
+
+Add staged_zwdfs_fallback=upper. While the AP waits for the block, and
+once it has reached it, the idle background chain checks channel 132,
+above the block and outside the ETSI weather radar band. A radar on the
+block then moves the AP to 132 where that check has passed, and to 36-48
+as before where it has not. While the block is in its NOP, an AP on
+36-48 moves on to 132 once that is available. The AP enters the block
+again from 132 as it does from 36-48.
+
+Channel 132 runs at 80 MHz where the regulatory rules allow 132-144 at
+80 MHz with one power limit, and at 40 MHz otherwise. In ETSI countries
+channel 144 reaches into the 5725-5875 MHz band of short range devices,
+with a lower power limit, while the driver applies the limit of the
+primary channel to the whole width.
+
+Report on ubus the fallback channel, its width and whether it is
+available, and why the AP cannot enter the block: its channels are not
+allowed in the country, or no DFS region is set, so that no CAC can run.
+Say the same in the log instead of waiting on 36-48 without a word,
+also where the missing country code leaves IEEE 802.11h off.
+---
+--- a/src/ap/ap_config.h
++++ b/src/ap/ap_config.h
+@@ -1200,6 +1200,7 @@
+ 	int enable_staged_zwdfs;
+ 	int staged_zwdfs_channel;
+ 	int staged_zwdfs_width;
++	int staged_zwdfs_fallback_upper;
+ 	enum {
+ 		LONG_PREAMBLE = 0,
+ 		SHORT_PREAMBLE = 1
+--- a/src/ap/dfs.c
++++ b/src/ap/dfs.c
+@@ -409,11 +409,234 @@
+ }
+ 
+ 
++/* The AP of the block has reached the staged channel and width. */
++static bool dfs_staged_at_target(struct hostapd_iface *iface)
++{
++	int final_channel = iface->conf->staged_zwdfs_channel;
++	u8 width = hostapd_get_oper_chwidth(iface->conf);
++	u8 seg0 = hostapd_get_oper_centr_freq_seg0_idx(iface->conf);
++
++	if (iface->conf->staged_zwdfs_width == 160)
++		return width == CONF_OPER_CHWIDTH_160MHZ && seg0 == 114;
++
++	return width == CONF_OPER_CHWIDTH_80MHZ &&
++		seg0 == (final_channel < 116 ? 106 : 122);
++}
++
++
++/*
++ * Why the regulatory rules keep the AP out of the block: its channels or
++ * width are not allowed in the country, or no DFS region is set, so that
++ * no CAC can run. NULL where the block can be staged.
++ */
++static const char * dfs_staged_upper_blocked(struct hostapd_iface *iface)
++{
++	struct hostapd_hw_modes *mode = iface->current_mode;
++	int final_channel = iface->conf->staged_zwdfs_channel;
++	bool wide = iface->conf->staged_zwdfs_width == 160;
++	int first = wide || final_channel < 116 ? 100 : 116;
++	int n_chans = wide ? 8 : 4;
++	struct hostapd_channel_data *chan;
++	int idx, i;
++
++	idx = dfs_staged_chan_idx(mode, first);
++	if (idx < 0)
++		return "country";
++
++	for (i = 0; i < n_chans; i++) {
++		chan = dfs_get_chan_data(mode, mode->channels[idx].freq + i * 20,
++					 idx);
++		if (!chan || (chan->flag & HOSTAPD_CHAN_DISABLED) ||
++		    !chan_bw_allowed(chan, num_chan_to_bw(n_chans), 1, !i))
++			return "country";
++	}
++
++	if (!iface->dfs_domain)
++		return "dfs_region";
++
++	return NULL;
++}
++
++
++/*
++ * The fallback above the block, for staged_zwdfs_fallback=upper: channel 132
++ * at 80 MHz where the regulatory rules allow 132-144 at 80 MHz with one power
++ * limit, otherwise at 40 MHz. In ETSI countries channel 144 reaches into the
++ * 5725-5875 MHz band of short range devices, with its lower power limit, and
++ * the fallback is 132-136. Returns the number of 20 MHz channels, 0 if none.
++ */
++static int dfs_staged_fallback_chans(struct hostapd_iface *iface,
++				     int *first_idx)
++{
++	struct hostapd_hw_modes *mode;
++	struct hostapd_channel_data *first, *chan;
++	int idx, n_chans, i;
++
++	if (!dfs_staged_upper(iface) ||
++	    !iface->conf->staged_zwdfs_fallback_upper)
++		return 0;
++
++	mode = iface->current_mode;
++	idx = dfs_staged_chan_idx(mode, 132);
++	if (idx < 0)
++		return 0;
++	first = &mode->channels[idx];
++	if (!chan_pri_allowed(first))
++		return 0;
++
++	for (n_chans = 4; n_chans >= 2; n_chans -= 2) {
++		for (i = 0; i < n_chans; i++) {
++			chan = dfs_get_chan_data(mode, first->freq + i * 20,
++						 idx);
++			if (!chan || (chan->flag & HOSTAPD_CHAN_DISABLED) ||
++			    !chan_bw_allowed(chan, num_chan_to_bw(n_chans), 1,
++					     !i) ||
++			    chan->max_tx_power < first->max_tx_power)
++				break;
++		}
++		if (i == n_chans) {
++			*first_idx = idx;
++			return n_chans;
++		}
++	}
++
++	return 0;
++}
++
++
++static bool dfs_staged_fallback_ready(struct hostapd_iface *iface)
++{
++	int idx, n_chans = dfs_staged_fallback_chans(iface, &idx);
++
++	return n_chans &&
++		dfs_chan_range_available(iface->current_mode, idx, n_chans,
++					 DFS_AVAILABLE);
++}
++
++
++/* The AP serves on the fallback above the block. */
++static bool dfs_staged_on_fallback(struct hostapd_iface *iface)
++{
++	u8 width = hostapd_get_oper_chwidth(iface->conf);
++
++	return dfs_staged_upper(iface) && iface->conf->channel == 132 &&
++		iface->conf->secondary_channel == 1 &&
++		(width == CONF_OPER_CHWIDTH_USE_HT ||
++		 (width == CONF_OPER_CHWIDTH_80MHZ &&
++		  hostapd_get_oper_centr_freq_seg0_idx(iface->conf) == 138));
++}
++
++
++/* Switch to the fallback above the block, which must be available. */
++static int dfs_staged_to_fallback(struct hostapd_iface *iface, bool planned)
++{
++	int idx, n_chans = dfs_staged_fallback_chans(iface, &idx);
++	u8 width = hostapd_get_oper_chwidth(iface->conf);
++	int ret;
++
++	dfs_staged_planned_csa = planned;
++	ret = hostapd_dfs_request_channel_switch(
++		iface, 132, 5660, 1, width,
++		n_chans == 4 ? CONF_OPER_CHWIDTH_80MHZ :
++		CONF_OPER_CHWIDTH_USE_HT,
++		n_chans == 4 ? 138 : 134, 0);
++	dfs_staged_planned_csa = false;
++
++	return ret;
++}
++
++
+ /*
+- * One step of the upper block: from 36-48 into the 80 MHz half that comes
+- * first, or from 100-112 to the whole block. The step switches where the
+- * channels are available, starts the background CAC of the half that is
+- * missing where it is usable, and otherwise waits for the end of its NOP.
++ * Leave the block, or the fallback, after a radar: go to the fallback above
++ * the block where its channels have been cleared, otherwise to non-DFS 36-48.
++ */
++static int dfs_staged_leave(struct hostapd_iface *iface)
++{
++	u8 width = hostapd_get_oper_chwidth(iface->conf);
++	int idx, n_chans = dfs_staged_fallback_chans(iface, &idx);
++
++	if (n_chans && !dfs_staged_on_fallback(iface) &&
++	    dfs_staged_fallback_ready(iface)) {
++		wpa_printf(MSG_INFO,
++			   "Staged ZWDFS: radar; switching to channel 132 at %d MHz",
++			   20 * n_chans);
++		return dfs_staged_to_fallback(iface, false);
++	}
++
++	if (n_chans)
++		wpa_printf(MSG_INFO,
++			   "Staged ZWDFS: radar; channels 132-%d not available, switching to channel 36",
++			   132 + 4 * (n_chans - 1));
++
++	return hostapd_dfs_request_channel_switch(
++		iface, 36, 5180, 1, width, CONF_OPER_CHWIDTH_80MHZ, 42, 0);
++}
++
++
++/* Run the CAC of channels chan and up on the background chain. */
++static int dfs_staged_background_cac(struct hostapd_iface *iface, int chan,
++				     int n_chans, const char *what)
++{
++	u8 chwidth = n_chans == 4 ? CONF_OPER_CHWIDTH_80MHZ :
++		CONF_OPER_CHWIDTH_USE_HT;
++	u8 seg0 = chan + 2 * (n_chans - 1);
++	int last = chan + 4 * (n_chans - 1);
++
++	iface->radar_background.channel = chan;
++	iface->radar_background.freq = 5000 + 5 * chan;
++	iface->radar_background.secondary_channel = 1;
++	iface->radar_background.centr_freq_seg0_idx = seg0;
++	iface->radar_background.centr_freq_seg1_idx = 0;
++	iface->radar_background.cac_started = 1;
++	iface->radar_background.temp_ch = 1;
++	if (hostapd_start_dfs_cac(iface, iface->conf->hw_mode,
++				  5000 + 5 * chan, chan,
++				  iface->conf->ieee80211n,
++				  iface->conf->ieee80211ac,
++				  iface->conf->ieee80211ax,
++				  iface->conf->ieee80211be,
++				  1, chwidth, seg0, 0, true)) {
++		wpa_printf(MSG_WARNING,
++			   "Staged ZWDFS: failed to start CAC on channels %d-%d",
++			   chan, last);
++		iface->radar_background.channel = -1;
++		iface->radar_background.cac_started = 0;
++		iface->radar_background.temp_ch = 0;
++		return -1;
++	}
++
++	wpa_printf(MSG_INFO,
++		   "Staged ZWDFS: checking %schannels %d-%d while AP stays on channel %d",
++		   what, chan, last, iface->conf->channel);
++	return 0;
++}
++
++
++/*
++ * Use the idle background chain to clear the fallback above the block, so
++ * that a radar on the block finds it available.
++ */
++static int dfs_staged_check_fallback(struct hostapd_iface *iface)
++{
++	struct hostapd_hw_modes *mode = iface->current_mode;
++	int idx, n_chans = dfs_staged_fallback_chans(iface, &idx);
++
++	if (!n_chans || dfs_staged_on_fallback(iface) ||
++	    dfs_chan_range_available(mode, idx, n_chans, DFS_AVAILABLE) ||
++	    !dfs_chan_range_available(mode, idx, n_chans, DFS_ANY_CHANNEL))
++		return 0;
++
++	return dfs_staged_background_cac(iface, 132, n_chans, "fallback ");
++}
++
++
++/*
++ * One step of the upper block: from 36-48, or from the fallback above the
++ * block, into the 80 MHz half that comes first, or from 100-112 to the whole
++ * block. The step switches where the channels are available, starts the
++ * background CAC of the half that is missing where it is usable, and
++ * otherwise waits for the end of its NOP. While the block waits, and once the
++ * AP has reached it, the background chain clears the fallback above it.
+  */
+ static int dfs_staged_upper_step(struct hostapd_iface *iface)
+ {
+@@ -423,6 +646,7 @@
+ 	u8 width = hostapd_get_oper_chwidth(iface->conf);
+ 	u8 seg0 = hostapd_get_oper_centr_freq_seg0_idx(iface->conf);
+ 	int block, first, n_chans, block_idx, first_idx, channel, ret;
++	const char *blocked;
+ 	u8 new_width, new_seg0;
+ 
+ 	if (iface->state != HAPD_IFACE_ENABLED || iface->cac_started ||
+@@ -430,8 +654,23 @@
+ 	    iface->radar_background.channel > 0)
+ 		return 0;
+ 
+-	if (iface->conf->channel == 36 &&
+-	    width == CONF_OPER_CHWIDTH_80MHZ && seg0 == 42) {
++	blocked = dfs_staged_upper_blocked(iface);
++	if (blocked) {
++		if (os_strcmp(blocked, "country") == 0)
++			wpa_printf(MSG_WARNING,
++				   "Staged ZWDFS: channel %d at %d MHz is not allowed in this country; AP stays on channel %d",
++				   final_channel, wide ? 160 : 80,
++				   iface->conf->channel);
++		else
++			wpa_printf(MSG_WARNING,
++				   "Staged ZWDFS: no DFS region, set the country code; AP stays on channel %d",
++				   iface->conf->channel);
++		return -1;
++	}
++
++	if ((iface->conf->channel == 36 &&
++	     width == CONF_OPER_CHWIDTH_80MHZ && seg0 == 42) ||
++	    dfs_staged_on_fallback(iface)) {
+ 		block = wide || final_channel < 116 ? 100 : 116;
+ 		channel = wide && final_channel >= 116 ?
+ 			final_channel - 16 : final_channel;
+@@ -456,6 +695,8 @@
+ 		n_chans = 8;
+ 		new_width = CONF_OPER_CHWIDTH_160MHZ;
+ 		new_seg0 = 114;
++	} else if (dfs_staged_at_target(iface)) {
++		return dfs_staged_check_fallback(iface);
+ 	} else {
+ 		return 0;
+ 	}
+@@ -480,38 +721,55 @@
+ 		return ret;
+ 	}
+ 
+-	/* The end of the NOP of the half starts its CAC. */
+-	if (!dfs_chan_range_available(mode, block_idx, 4, DFS_ANY_CHANNEL))
+-		return 0;
+-
+-	iface->radar_background.channel = block;
+-	iface->radar_background.freq = 5000 + 5 * block;
+-	iface->radar_background.secondary_channel = 1;
+-	iface->radar_background.centr_freq_seg0_idx = block + 6;
+-	iface->radar_background.centr_freq_seg1_idx = 0;
+-	iface->radar_background.cac_started = 1;
+-	iface->radar_background.temp_ch = 1;
+-	if (hostapd_start_dfs_cac(iface, iface->conf->hw_mode,
+-				  5000 + 5 * block, block,
+-				  iface->conf->ieee80211n,
+-				  iface->conf->ieee80211ac,
+-				  iface->conf->ieee80211ax,
+-				  iface->conf->ieee80211be,
+-				  1, CONF_OPER_CHWIDTH_80MHZ, block + 6, 0,
+-				  true)) {
+-		wpa_printf(MSG_WARNING,
+-			   "Staged ZWDFS: failed to start CAC on channels %d-%d",
+-			   block, block + 12);
+-		iface->radar_background.channel = -1;
+-		iface->radar_background.cac_started = 0;
+-		iface->radar_background.temp_ch = 0;
+-		return -1;
++	/* The end of the NOP of the half starts its CAC. Until then the AP
++	 * waits above the block where that is cleared. */
++	if (!dfs_chan_range_available(mode, block_idx, 4, DFS_ANY_CHANNEL)) {
++		if (iface->conf->channel == 36 &&
++		    dfs_staged_fallback_ready(iface)) {
++			wpa_printf(MSG_INFO,
++				   "Staged ZWDFS: channels %d-%d in NOP; switching to channel 132",
++				   block, block + 12);
++			return dfs_staged_to_fallback(iface, true);
++		}
++		return dfs_staged_check_fallback(iface);
+ 	}
+ 
+-	wpa_printf(MSG_INFO,
+-		   "Staged ZWDFS: checking channels %d-%d while AP stays on channel %d",
+-		   block, block + 12, iface->conf->channel);
+-	return 0;
++	return dfs_staged_background_cac(iface, block, 4, "");
++}
++
++
++/*
++ * State of the staged AP of the block for the status report: why it cannot
++ * enter the block, and its fallback above the block.
++ */
++const char * hostapd_dfs_staged_blocked(struct hostapd_iface *iface)
++{
++	if (!iface->conf->enable_staged_zwdfs || !iface->current_mode ||
++	    iface->current_mode->mode != HOSTAPD_MODE_IEEE80211A)
++		return NULL;
++
++	/* No CAC runs without IEEE 802.11h, which needs the country code. */
++	if (!iface->conf->ieee80211h || !iface->dfs_domain)
++		return "dfs_region";
++
++	if (!dfs_staged_upper(iface))
++		return NULL;
++
++	return dfs_staged_upper_blocked(iface);
++}
++
++
++int hostapd_dfs_staged_fallback(struct hostapd_iface *iface, int *width,
++				bool *ready)
++{
++	int idx, n_chans = dfs_staged_fallback_chans(iface, &idx);
++
++	if (!n_chans)
++		return 0;
++
++	*width = 20 * n_chans;
++	*ready = dfs_staged_fallback_ready(iface);
++	return 132;
+ }
+ 
+ 
+@@ -526,6 +784,15 @@
+ 	int secondary_channel;
+ 	int i;
+ 
++	if (iface->conf->enable_staged_zwdfs && !iface->conf->ieee80211h &&
++	    iface->current_mode &&
++	    iface->current_mode->mode == HOSTAPD_MODE_IEEE80211A) {
++		wpa_printf(MSG_WARNING,
++			   "Staged ZWDFS: no radar check without the country code; AP stays on channel %d",
++			   iface->conf->channel);
++		return;
++	}
++
+ 	if (dfs_staged_upper(iface)) {
+ 		dfs_staged_upper_step(iface);
+ 		return;
+@@ -1963,15 +2230,15 @@
+ 	if (iface->cac_started)
+ 		return hostapd_dfs_start_channel_switch_cac(iface);
+ 
+-	/* Radar in the upper block: back to non-DFS 36-48, where the staged
+-	 * CAC starts again once the NOP of the block ends. */
++	/* Radar in the upper block, or on its fallback: to the fallback above
++	 * the block where it is cleared, otherwise back to non-DFS 36-48. The
++	 * staged CAC starts again once the NOP of the block ends. */
+ 	if (dfs_staged_upper(iface) &&
+ 	    (hostapd_get_oper_centr_freq_seg0_idx(iface->conf) == 106 ||
+ 	     hostapd_get_oper_centr_freq_seg0_idx(iface->conf) == 114 ||
+-	     hostapd_get_oper_centr_freq_seg0_idx(iface->conf) == 122))
+-		return hostapd_dfs_request_channel_switch(
+-			iface, 36, 5180, 1, current_vht_oper_chwidth,
+-			CONF_OPER_CHWIDTH_80MHZ, 42, 0);
++	     hostapd_get_oper_centr_freq_seg0_idx(iface->conf) == 122 ||
++	     dfs_staged_on_fallback(iface)))
++		return dfs_staged_leave(iface);
+ 
+ 	/* The original lower 80 MHz block never required CAC. Returning to
+ 	 * it after radar on a staged 80 or 160 MHz channel avoids a new CAC
+--- a/src/ap/dfs.h
++++ b/src/ap/dfs.h
+@@ -12,6 +12,9 @@
+ int hostapd_handle_dfs(struct hostapd_iface *iface);
+ void hostapd_dfs_start_staged_cac(struct hostapd_iface *iface);
+ void hostapd_dfs_staged_cac_deinit(struct hostapd_iface *iface);
++const char * hostapd_dfs_staged_blocked(struct hostapd_iface *iface);
++int hostapd_dfs_staged_fallback(struct hostapd_iface *iface, int *width,
++				bool *ready);
+ 
+ int hostapd_dfs_complete_cac(struct hostapd_iface *iface, int success, int freq,
+ 			     int ht_enabled, int chan_offset, int chan_width,
+--- a/src/ap/ubus.c
++++ b/src/ap/ubus.c
+@@ -27,6 +27,7 @@
+ #include "taxonomy.h"
+ #include "airtime_policy.h"
+ #include "hw_features.h"
++#include "dfs.h"
+ #include "base64.h"
+ #include "robust_av.h"
+ #include "scs.h"
+@@ -770,7 +771,10 @@
+ 	unsigned int secs = iface->radar_background.cac_ms / 1000;
+ 	int half = iface->radar_background.cac_width / 2;
+ 	int cf1 = iface->radar_background.cac_cf1;
++	int fallback, fallback_width = 0;
++	bool fallback_ready = false;
+ 	struct os_reltime age;
++	const char *blocked;
+ 
+ 	if (iface->radar_background.channel > 0 &&
+ 	    iface->radar_background.cac_started && secs) {
+@@ -797,6 +801,18 @@
+ 				hapd->iconf->staged_zwdfs_width == 160 ?
+ 				160 : 80);
+ 	}
++
++	blocked = hostapd_dfs_staged_blocked(iface);
++	if (blocked)
++		blobmsg_add_string(&b, "staged_blocked", blocked);
++
++	fallback = hostapd_dfs_staged_fallback(iface, &fallback_width,
++					       &fallback_ready);
++	if (fallback) {
++		blobmsg_add_u32(&b, "fallback_channel", fallback);
++		blobmsg_add_u32(&b, "fallback_width", fallback_width);
++		blobmsg_add_u8(&b, "fallback_ready", fallback_ready);
++	}
+ }
+ 
+ static int
+--- a/hostapd/config_file.c
++++ b/hostapd/config_file.c
+@@ -3599,6 +3599,17 @@
+ 		conf->staged_zwdfs_channel = atoi(pos);
+ 	} else if (os_strcmp(buf, "staged_zwdfs_width") == 0) {
+ 		conf->staged_zwdfs_width = atoi(pos) == 160 ? 160 : 0;
++	} else if (os_strcmp(buf, "staged_zwdfs_fallback") == 0) {
++		if (os_strcmp(pos, "upper") == 0) {
++			conf->staged_zwdfs_fallback_upper = 1;
++		} else if (os_strcmp(pos, "lower") == 0) {
++			conf->staged_zwdfs_fallback_upper = 0;
++		} else {
++			wpa_printf(MSG_ERROR,
++				   "Line %d: invalid staged_zwdfs_fallback '%s'",
++				   line, pos);
++			return 1;
++		}
+ 	} else if (os_strcmp(buf, "min_tx_power") == 0) {
+ 		int val = atoi(pos);
+ 
