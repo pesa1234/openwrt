@@ -530,7 +530,7 @@ vendor responses.
 +		return 0;
 +	}
 +
-+	wpa_printf(MSG_INFO,
++	wpa_printf(MSG_DEBUG,
 +		   "nl80211: request EDCCA enable=%u (%s) compensation=%d",
 +		   edcca_enable, edcca_enable ? "auto" : "force-disable",
 +		   edcca_compensation);
@@ -554,7 +554,7 @@ vendor responses.
 +		wpa_printf(MSG_ERROR, "Failed to configure EDCCA enable. ret=%d (%s) ",
 +			   ret, strerror(-ret));
 +	} else {
-+		wpa_printf(MSG_INFO,
++		wpa_printf(MSG_DEBUG,
 +			   "nl80211: EDCCA enable request accepted by driver");
 +	}
 +	return ret;
@@ -580,7 +580,7 @@ vendor responses.
 +		return 0;
 +	}
 +
-+	wpa_printf(MSG_INFO,
++	wpa_printf(MSG_DEBUG,
 +		   "nl80211: request EDCCA thresholds BW20=%d BW40=%d BW80=%d BW160=%d",
 +		   threshold[0], threshold[1], threshold[2], threshold[3]);
 +
@@ -604,7 +604,7 @@ vendor responses.
 +		wpa_printf(MSG_ERROR, "Failed to configure EDCCA threshold. ret=%d (%s) ",
 +			   ret, strerror(-ret));
 +	} else {
-+		wpa_printf(MSG_INFO,
++		wpa_printf(MSG_DEBUG,
 +			   "nl80211: EDCCA threshold request accepted by driver");
 +	}
 +	return ret;
