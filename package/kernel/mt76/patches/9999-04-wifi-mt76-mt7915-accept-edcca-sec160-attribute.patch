@@ -26,8 +26,8 @@
  
  	err = nla_parse(tb, MTK_VENDOR_ATTR_EDCCA_CTRL_MAX, data, data_len,
 @@ -1330,6 +1332,9 @@ static int mt7915_vendor_edcca_ctrl(stru
- 			 edcca_value[0] ? "auto" : "force-disable",
- 			 edcca_compensation);
+ 			   edcca_value[0] ? "auto" : "force-disable",
+ 			   edcca_compensation);
  	} else if (edcca_mode == EDCCA_CTRL_SET_THERS) {
 +		/* The connac2 firmware has thresholds for BW20/40/80 only.
 +		 * hostapd also sends SEC160, which is accepted and ignored.

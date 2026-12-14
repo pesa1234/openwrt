@@ -222,14 +222,14 @@ Subject: [PATCH] wifi: mt76: mt7915: add vendor subcmd EDCCA ctrl
 +		err = mt7915_mcu_set_edcca(phy, edcca_mode, edcca_value,
 +					   edcca_compensation);
 +		if (err) {
-+			dev_err(phy->dev->mt76.dev,
-+				"EDCCA enable request failed: ret=%d\n", err);
++			wiphy_err(wiphy,
++				  "EDCCA enable request failed: ret=%d\n", err);
 +			return err;
 +		}
-+		dev_info(phy->dev->mt76.dev,
-+			 "EDCCA enable request accepted by driver: mode=%s compensation=%d\n",
-+			 edcca_value[0] ? "auto" : "force-disable",
-+			 edcca_compensation);
++		wiphy_info(wiphy,
++			   "EDCCA enable request accepted by driver: mode=%s compensation=%d\n",
++			   edcca_value[0] ? "auto" : "force-disable",
++			   edcca_compensation);
 +	} else if (edcca_mode == EDCCA_CTRL_SET_THERS) {
 +		if (!tb[MTK_VENDOR_ATTR_EDCCA_CTRL_PRI20_VAL] ||
 +		    !tb[MTK_VENDOR_ATTR_EDCCA_CTRL_SEC40_VAL] ||
@@ -245,14 +245,14 @@ Subject: [PATCH] wifi: mt76: mt7915: add vendor subcmd EDCCA ctrl
 +		err = mt7915_mcu_set_edcca(phy, edcca_mode, edcca_value,
 +					   edcca_compensation);
 +		if (err) {
-+			dev_err(phy->dev->mt76.dev,
-+				"EDCCA threshold request failed: ret=%d\n", err);
++			wiphy_err(wiphy,
++				  "EDCCA threshold request failed: ret=%d\n", err);
 +			return err;
 +		}
-+		dev_info(phy->dev->mt76.dev,
-+			 "EDCCA threshold request accepted by driver: BW20=%d BW40=%d BW80=%d\n",
-+			 (s8)edcca_value[0], (s8)edcca_value[1],
-+			 (s8)edcca_value[2]);
++		wiphy_info(wiphy,
++			   "EDCCA threshold request accepted by driver: BW20=%d BW40=%d BW80=%d\n",
++			   (s8)edcca_value[0], (s8)edcca_value[1],
++			   (s8)edcca_value[2]);
 +	} else {
 +		return -EINVAL;
 +	}

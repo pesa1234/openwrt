@@ -156,15 +156,15 @@ index 7ffc625..81c5741 100644
  	err = nla_parse(tb, MTK_VENDOR_ATTR_EDCCA_CTRL_MAX, data, data_len,
  			edcca_ctrl_policy, NULL);
 @@ -1477,6 +1478,9 @@ static int mt7915_vendor_edcca_ctrl(struct wiphy *wiphy,
- 				"EDCCA enable request failed: ret=%d\n", err);
+ 				  "EDCCA enable request failed: ret=%d\n", err);
  			return err;
  		}
 +		phy->edcca.set = true;
 +		phy->edcca.mode = edcca_value[0];
 +		phy->edcca.compensation = edcca_compensation;
- 		dev_info(phy->dev->mt76.dev,
- 			 "EDCCA enable request accepted by driver: mode=%s compensation=%d\n",
- 			 edcca_value[0] ? "auto" : "force-disable",
+ 		wiphy_info(wiphy,
+ 			   "EDCCA enable request accepted by driver: mode=%s compensation=%d\n",
+ 			   edcca_value[0] ? "auto" : "force-disable",
 @@ -1496,6 +1500,19 @@ static int mt7915_vendor_edcca_ctrl(struct wiphy *wiphy,
  			nla_get_u8(tb[MTK_VENDOR_ATTR_EDCCA_CTRL_SEC40_VAL]);
  		edcca_value[2] =
@@ -186,7 +186,7 @@ index 7ffc625..81c5741 100644
  					   edcca_compensation);
  		if (err) {
 @@ -1503,6 +1520,15 @@ static int mt7915_vendor_edcca_ctrl(struct wiphy *wiphy,
- 				"EDCCA threshold request failed: ret=%d\n", err);
+ 				  "EDCCA threshold request failed: ret=%d\n", err);
  			return err;
  		}
 +		/* 0x7f keeps the current value of that bandwidth, also
@@ -198,6 +198,6 @@ index 7ffc625..81c5741 100644
 +			if (edcca_value[i] != 0x7f)
 +				phy->edcca.thres[i] = edcca_value[i];
 +		phy->edcca.thres_set = true;
- 		dev_info(phy->dev->mt76.dev,
- 			 "EDCCA threshold request accepted by driver: BW20=%d BW40=%d BW80=%d\n",
- 			 (s8)edcca_value[0], (s8)edcca_value[1],
+ 		wiphy_info(wiphy,
+ 			   "EDCCA threshold request accepted by driver: BW20=%d BW40=%d BW80=%d\n",
+ 			   (s8)edcca_value[0], (s8)edcca_value[1],

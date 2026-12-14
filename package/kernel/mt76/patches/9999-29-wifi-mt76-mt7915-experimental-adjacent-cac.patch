@@ -259,8 +259,8 @@ Beacon continuity and RF radar detection still need hardware validation.
 +		return;
 +
  	if (phy->rdd_hw_value == chandef->chan->hw_value) {
- 		dev_info(dev->mt76.dev,
- 			 "%s: radar detection for channel=%u in progress, ignore r->rdd_idx=%d\n",
+ 		dev_dbg(dev->mt76.dev,
+ 			"%s: radar detection for channel=%u in progress, ignore r->rdd_idx=%d\n",
 @@ -3583,6 +3604,19 @@ int mt7915_mcu_set_chan_info(struct mt79
  		req.center_ch2 = ieee80211_frequency_to_channel(freq2);
  	}

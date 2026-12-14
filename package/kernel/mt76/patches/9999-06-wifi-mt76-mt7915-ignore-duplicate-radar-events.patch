@@ -29,9 +29,9 @@
 +	chandef = &phy->mt76->chandef;
 +
 +	if (phy->rdd_hw_value == chandef->chan->hw_value) {
-+		dev_info(dev->mt76.dev,
-+			 "%s: radar detection for channel=%u in progress, ignore r->rdd_idx=%d\n",
-+			 __func__, phy->rdd_hw_value, r->rdd_idx);
++		dev_dbg(dev->mt76.dev,
++			"%s: radar detection for channel=%u in progress, ignore r->rdd_idx=%d\n",
++			__func__, phy->rdd_hw_value, r->rdd_idx);
 +		return;
 +	}
 +
