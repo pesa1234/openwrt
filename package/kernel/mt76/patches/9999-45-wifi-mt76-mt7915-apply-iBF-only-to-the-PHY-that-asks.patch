@@ -1,0 +1,188 @@
+From: Andrea Pesaresi <andreapesaresi82@gmail.com>
+Date: Tue, 15 Dec 2026 14:00:00 +0100
+Subject: [PATCH] wifi: mt76: mt7915: apply iBF only to the PHY that asks for it
+
+The iBF switch of the firmware is device-wide, but each station has its own
+beamforming record. The record was filled from the device-wide flag, so
+enabling iBF on 2.4 GHz also enabled it for the 5 GHz stations without
+explicit beamforming.
+
+This matters on boards whose EEPROM has no iBF phase calibration for part
+of the 5 GHz channels.
+
+Fill the station record from the per-PHY request. Let debugfs set and
+report the state of its own PHY, and report the per-PHY state in the vendor
+dump too: hostapd stores that value and sends it back at the next setup.
+
+Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
+---
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -24,22 +24,26 @@ struct hw_queue_map {
+ static int
+ mt7915_implicit_txbf_set(void *data, u64 val)
+ {
+-	struct mt7915_dev *dev = data;
++	struct mt7915_phy *phy = data;
++	struct mt7915_dev *dev = phy->dev;
++	int ret;
+ 
+ 	/* The existing connected stations shall reconnect to apply
+ 	 * new implicit txbf configuration.
+ 	 */
+-	dev->ibf = !!val;
++	mutex_lock(&dev->mt76.mutex);
++	ret = mt7915_set_ibf(phy, !!val);
++	mutex_unlock(&dev->mt76.mutex);
+ 
+-	return mt7915_mcu_set_txbf(dev, MT_BF_TYPE_UPDATE);
++	return ret;
+ }
+ 
+ static int
+ mt7915_implicit_txbf_get(void *data, u64 *val)
+ {
+-	struct mt7915_dev *dev = data;
++	struct mt7915_phy *phy = data;
+ 
+-	*val = dev->ibf;
++	*val = !!(phy->dev->ibf_phy_mask & BIT(phy->mt76->band_idx));
+ 
+ 	return 0;
+ }
+@@ -1531,7 +1535,7 @@ int mt7915_init_debugfs(struct mt7915_ph
+ 			    &mt7915_fw_util_wm_fops);
+ 	debugfs_create_file("fw_util_wa", 0400, dir, dev,
+ 			    &mt7915_fw_util_wa_fops);
+-	debugfs_create_file("implicit_txbf", 0600, dir, dev,
++	debugfs_create_file("implicit_txbf", 0600, dir, phy,
+ 			    &fops_implicit_txbf);
+ 	debugfs_create_file("txpower_sku", 0400, dir, phy,
+ 			    &mt7915_txpower_fops);
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -163,6 +163,33 @@ static void mt7915_edcca_reset(struct mt
+ 	phy->edcca.thres_set = false;
+ }
+ 
++int mt7915_set_ibf(struct mt7915_phy *phy, bool enable)
++{
++	struct mt7915_dev *dev = phy->dev;
++	u8 old_mask = dev->ibf_phy_mask;
++	bool old_ibf = dev->ibf;
++	int ret;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	if (enable)
++		dev->ibf_phy_mask |= BIT(phy->mt76->band_idx);
++	else
++		dev->ibf_phy_mask &= ~BIT(phy->mt76->band_idx);
++
++	dev->ibf = !!dev->ibf_phy_mask;
++	if (dev->ibf == old_ibf)
++		return 0;
++
++	ret = mt7915_mcu_set_txbf(dev, MT_BF_TYPE_UPDATE);
++	if (ret) {
++		dev->ibf_phy_mask = old_mask;
++		dev->ibf = old_ibf;
++	}
++
++	return ret;
++}
++
+ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ {
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1768,13 +1768,15 @@ mt7915_mcu_sta_bfer_tlv(struct mt7915_de
+ 		{2, 4, 4, 0},	/* 3x1, 3x2, 3x3, 3x4 */
+ 		{3, 5, 6, 0}	/* 4x1, 4x2, 4x3, 4x4 */
+ 	};
+-	bool ebf;
++	bool ebf, ibf;
+ 
+ 	if (!(sta->deflink.ht_cap.ht_supported || sta->deflink.he_cap.has_he))
+ 		return;
+ 
+ 	ebf = mt7915_is_ebf_supported(phy, vif, sta, false);
+-	if (!ebf && !dev->ibf)
++	/* the firmware switch is device-wide, the request is per PHY */
++	ibf = dev->ibf_phy_mask & BIT(phy->mt76->band_idx);
++	if (!ebf && !ibf)
+ 		return;
+ 
+ 	if (sta->deflink.he_cap.has_he && ebf) {
+@@ -1799,7 +1801,7 @@ mt7915_mcu_sta_bfer_tlv(struct mt7915_de
+ 	else
+ 		return;
+ 
+-	bf->bf_cap = ebf ? ebf : dev->ibf << 1;
++	bf->bf_cap = ebf ? ebf : ibf << 1;
+ 	bf->bw = sta->deflink.bandwidth;
+ 	bf->ibf_dbw = sta->deflink.bandwidth;
+ 	bf->ibf_nrow = tx_ant;
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -807,6 +807,7 @@ int mt7915_mcu_set_txpower_frame(struct
+ 				 struct ieee80211_vif *vif,
+ 				 struct ieee80211_sta *sta, s8 txpower);
+ int mt7915_mcu_set_txbf(struct mt7915_dev *dev, u8 action);
++int mt7915_set_ibf(struct mt7915_phy *phy, bool enable);
+ int mt7915_mcu_set_fcc5_lpn(struct mt7915_dev *dev, int val);
+ int mt7915_mcu_set_pulse_th(struct mt7915_dev *dev,
+ 			    const struct mt7915_dfs_pulse *pulse);
+--- a/mt7915/vendor.c
++++ b/mt7915/vendor.c
+@@ -1621,9 +1621,7 @@ static int mt7915_vendor_ibf_ctrl(struct
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	struct mt7915_dev *dev = phy->dev;
+ 	struct nlattr *tb[NUM_MTK_VENDOR_ATTRS_IBF_CTRL];
+-	bool old_ibf;
+ 	int err;
+-	u8 old_ibf_phy_mask, phy_mask, val;
+ 
+ 	err = nla_parse(tb, MTK_VENDOR_ATTR_IBF_CTRL_MAX, data, data_len,
+ 			ibf_ctrl_policy, NULL);
+@@ -1633,28 +1631,8 @@ static int mt7915_vendor_ibf_ctrl(struct
+ 	if (!tb[MTK_VENDOR_ATTR_IBF_CTRL_ENABLE])
+ 		return 0;
+ 
+-	val = nla_get_u8(tb[MTK_VENDOR_ATTR_IBF_CTRL_ENABLE]);
+-	phy_mask = BIT(phy->mt76->band_idx);
+-
+ 	mutex_lock(&dev->mt76.mutex);
+-	old_ibf_phy_mask = dev->ibf_phy_mask;
+-	old_ibf = dev->ibf;
+-
+-	if (val)
+-		dev->ibf_phy_mask |= phy_mask;
+-	else
+-		dev->ibf_phy_mask &= ~phy_mask;
+-
+-	dev->ibf = !!dev->ibf_phy_mask;
+-	if (dev->ibf == old_ibf)
+-		goto out;
+-
+-	err = mt7915_mcu_set_txbf(dev, MT_BF_TYPE_UPDATE);
+-	if (err) {
+-		dev->ibf_phy_mask = old_ibf_phy_mask;
+-		dev->ibf = old_ibf;
+-	}
+-out:
++	err = mt7915_set_ibf(phy, nla_get_u8(tb[MTK_VENDOR_ATTR_IBF_CTRL_ENABLE]));
+ 	mutex_unlock(&dev->mt76.mutex);
+ 	return err;
+ }
+@@ -1672,7 +1650,8 @@ mt7915_vendor_ibf_ctrl_dump(struct wiphy
+ 		return -ENOENT;
+ 	*storage = 1;
+ 
+-	if (nla_put_u8(skb, MTK_VENDOR_ATTR_IBF_DUMP_ENABLE, dev->ibf))
++	if (nla_put_u8(skb, MTK_VENDOR_ATTR_IBF_DUMP_ENABLE,
++		       !!(dev->ibf_phy_mask & BIT(phy->mt76->band_idx))))
+ 		return -ENOMEM;
+ 
+ 	return 1;
