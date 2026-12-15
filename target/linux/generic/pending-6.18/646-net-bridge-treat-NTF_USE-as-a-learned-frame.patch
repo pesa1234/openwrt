@@ -1,0 +1,62 @@
+From: Andrea Pesaresi <andreapesaresi82@gmail.com>
+Date: Tue, 15 Dec 2026 15:09:46 +0100
+Subject: [PATCH] net: bridge: treat NTF_USE as a learned frame
+
+RTM_NEWNEIGH with NTF_USE is the way for user space to refresh an FDB
+entry of the bridge, in place of the frames the bridge does not see.
+bridger uses it for the flows it forwards before the bridge.
+
+The refresh also marks the entry as added by the user. switchdev is not
+notified of the dynamic entries of the user, so from the first refresh on
+the driver misses every move of that address to another port, until the
+entry expires.
+
+On a GL-MT6000 (MT7531) the PC and a second access point are behind lan1.
+A client that came back from the second access point was in the bridge on
+the Wi-Fi port, while the switch still had it on lan1 and dropped the
+frames of the PC to it: 200 pings were lost and added 204 to RxFiltering
+of lan1. It lasted almost 4 minutes, until the switch aged the entry out.
+
+Update the entry as a frame from that address does, without the user mark.
+For the same reason, without VLAN filtering do not create an entry for
+every VLAN of the port when the request has no VLAN: the bridge does not
+use them and does not move them when the client roams, and the drivers
+would now be notified of them.
+
+Tested with user mode Linux and a notifier that prints the FDB events: an
+address learned on a port, refreshed with "bridge fdb replace ... master
+use dynamic" and moved to a second port gives no event without this
+change, and the deletion and the addition with it, also with VLAN
+filtering enabled.
+
+Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
+---
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -1287,9 +1287,13 @@ static int __br_fdb_add(struct ndmsg *nd
+ 		if (!nbp_state_should_learn(p))
+ 			return 0;
+ 
++		/* Same as a frame from this address on the port. The entry is
++		 * not marked as added by the user: switchdev is not notified of
++		 * such dynamic entries, and would miss the next roaming.
++		 */
+ 		local_bh_disable();
+ 		rcu_read_lock();
+-		br_fdb_update(br, p, addr, vid, BIT(BR_FDB_ADDED_BY_USER));
++		br_fdb_update(br, p, addr, vid, 0);
+ 		rcu_read_unlock();
+ 		local_bh_enable();
+ 	} else if (ndm->ndm_flags & NTF_EXT_LEARNED) {
+@@ -1389,6 +1393,11 @@ int br_fdb_add(struct ndmsg *ndm, struct
+ 		if (err || !vg || !vg->num_vlans)
+ 			goto out;
+ 
++		/* Without VLAN filtering a frame refreshes only this entry. */
++		if ((ndm->ndm_flags & NTF_USE) &&
++		    !br_opt_get(br, BROPT_VLAN_ENABLED))
++			goto out;
++
+ 		/* We have vlans configured on this port and user didn't
+ 		 * specify a VLAN.  To be nice, add/update entry for every
+ 		 * vlan on this port.
