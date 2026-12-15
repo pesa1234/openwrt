@@ -1,0 +1,37 @@
+From: Andrea Pesaresi <andreapesaresi82@gmail.com>
+Date: Tue, 15 Dec 2026 22:30:00 +0100
+Subject: [PATCH] wifi: mac80211: keep the VHT MCS map of the 2.4 GHz stations
+
+hostapd passes the VHT capabilities of the 2.4 GHz stations when the vendor
+VHT is enabled, but mac80211 drops them because no channel of the band
+supports 80 MHz. A driver then cannot know which stations receive the
+vendor 256-QAM rates, VHT MCS 8 and 9.
+
+Copy the MCS map and leave vht_supported unset. With it set, the bandwidth,
+the A-MSDU and the A-MPDU limits of the station would come from its VHT
+capabilities, while most of its frames are HT ones: the bandwidth of a
+20 MHz station would be that of the BSS.
+
+Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
+---
+--- a/net/mac80211/vht.c
++++ b/net/mac80211/vht.c
+@@ -137,6 +137,18 @@ ieee80211_vht_cap_ie_to_sta_vht_cap(struct ieee80211_sub_if_data *sdata,
+ 	if (WARN_ON_ONCE(sdata->vif.type == NL80211_IFTYPE_NAN_DATA))
+ 		return;
+ 
++	if (sband && sband->band == NL80211_BAND_2GHZ) {
++		/*
++		 * There is no VHT in this band, so the station stays an HT or
++		 * HE one, with the limits of those. Only keep its MCS map: a
++		 * driver that sends the vendor 256-QAM rates has to know if
++		 * the station receives them.
++		 */
++		memcpy(&vht_cap->vht_mcs, &vht_cap_ie->supp_mcs,
++		       sizeof(struct ieee80211_vht_mcs_info));
++		return;
++	}
++
+ 	if (sband) {
+ 		/* Allow VHT if at least one channel on the sband supports 80 MHz */
+ 		bool have_80mhz = false;

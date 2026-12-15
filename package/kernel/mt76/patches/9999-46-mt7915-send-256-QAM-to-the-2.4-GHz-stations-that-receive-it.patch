@@ -1,0 +1,53 @@
+From: Andrea Pesaresi <andreapesaresi82@gmail.com>
+Date: Tue, 15 Dec 2026 22:30:00 +0100
+Subject: [PATCH] wifi: mt76: mt7915: send 256-QAM to the 2.4 GHz stations that
+ receive it
+
+With VHT advertised in the 2.4 GHz band the stations send VHT MCS 8 and 9
+to the AP, but the AP never sends them.
+
+The rate control of the firmware has these rates in its HT tables for the
+2.4 GHz channels. Before it sends one, it looks at gband_256 of the rate
+record of the station: 1 allows them, 2 is for the stations to be probed,
+and with any other value it replaces the rate with HT MCS 7. The driver
+never set the field.
+
+Set it for the stations with VHT MCS 8 or 9 in their MCS map, which
+mac80211 keeps since "wifi: mac80211: keep the VHT MCS map of the 2.4 GHz
+stations". The MediaTek driver sets it for the stations with VHT
+capabilities too. The firmware stops using these rates by itself for the
+stations that do not receive them.
+
+Found in the MT7986 and MT7981 firmware 20260515.
+
+Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -2083,6 +2083,7 @@ mt7915_mcu_sta_rate_ctrl_tlv(struct sk_buff *skb, struct mt7915_dev *dev,
+ 	struct tlv *tlv;
+ 	u32 supp_rate = sta->deflink.supp_rates[band];
+ 	u32 cap = sta->wme ? STA_CAP_WMM : 0;
++	u16 vht_1ss;
+ 
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_RA, sizeof(*ra));
+ 	ra = (struct sta_rec_ra *)tlv;
+@@ -2134,6 +2135,18 @@ mt7915_mcu_sta_rate_ctrl_tlv(struct sk_buff *skb, struct mt7915_dev *dev,
+ 		mt7915_mcu_set_sta_ht_mcs(sta, ra->ht_mcs,
+ 					  mask->control[band].ht_mcs);
+ 		ra->supp_ht_mcs = *(__le32 *)ra->ht_mcs;
++
++		/* In the 2.4 GHz band the firmware tries VHT MCS 8 and 9 for
++		 * HT stations too, but without this flag it sends HT MCS 7 in
++		 * their place. The station is not a VHT one for mac80211,
++		 * which only keeps its MCS map.
++		 */
++		vht_1ss = le16_to_cpu(sta->deflink.vht_cap.vht_mcs.rx_mcs_map) &
++			  IEEE80211_VHT_MCS_NOT_SUPPORTED;
++		if (band == NL80211_BAND_2GHZ &&
++		    (vht_1ss == IEEE80211_VHT_MCS_SUPPORT_0_8 ||
++		     vht_1ss == IEEE80211_VHT_MCS_SUPPORT_0_9))
++			ra->gband_256 = 1;
+ 	}
+ 
+ 	if (sta->deflink.vht_cap.vht_supported) {
