@@ -1,0 +1,119 @@
+Subject: [PATCH] wifi: mt76: mt7915: keep RX3 of MT7981 out of the data path
+
+The dedicated CAC (9999-30) sets three RX paths on the 5 GHz radio of
+MT7981, also for the data. That is harmless while the background CAC
+runs, since the firmware then tunes RX3 to the other channel. Once it
+stops, RX3 goes back to the data path and spoils the reception, until
+the next background CAC starts. On a GL-MT3000 on 100/80, with a 2x2 HE
+client (iperf3, 4 TCP streams, Mbit/s):
+
+                                  uplink    downlink
+  background CAC running          884       857-879
+  after its stop, RX paths 0x7    467-524   517-750
+  after its stop, RX paths 0x3    887-899   869-889
+
+The RX path mask alone switches between the last two rows. The vendor
+driver sends the RX path command after every channel switch; with 0x7
+that does not help.
+
+Always use the antenna mask for the data, and send the RX path command
+again after the STOP of the background CAC and after a channel switch.
+The off-channel scan START hands RX3 to the firmware by itself: its
+rx_stream keeps the three chains and radars are still detected.
+
+Do not set 0x7 just before that START. After a cold boot, that left the
+radio deaf in 4 starts out of 8: no frame received until the next
+channel switch. Without it, as here, 0 out of 17.
+
+Report the signal of the two data chains only: RX3 reads +17 dBm when it
+is off.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -376,7 +376,10 @@ mt7915_mac_fill_rx(struct mt7915_dev *de
+ 		if (v0 & MT_PRXV_HT_AD_CODE)
+ 			status->enc_flags |= RX_ENC_FLAG_LDPC;
+ 
+-		status->chains = mt7915_band_chainmask(phy);
++		/* RX3 of MT7981 takes no data: its level means nothing */
++		status->chains = is_mt7981(&dev->mt76) ?
++				 phy->mt76->antenna_mask :
++				 mt7915_band_chainmask(phy);
+ 		status->chain_signal[0] = to_rssi(MT_PRXV_RCPI0, v1);
+ 		status->chain_signal[1] = to_rssi(MT_PRXV_RCPI1, v1);
+ 		status->chain_signal[2] = to_rssi(MT_PRXV_RCPI2, v1);
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -527,6 +527,12 @@ int mt7915_set_channel(struct mt76_phy *
+ 	if (ret)
+ 		goto out;
+ 
++	if (!dev->rdd2_phy) {
++		ret = mt7915_mcu_restore_rx_path(phy);
++		if (ret)
++			goto out;
++	}
++
+ 	mt7915_mac_set_timing(phy);
+ 	ret = mt7915_dfs_init_radar_detector(phy);
+ 	mt7915_mac_cca_stats_reset(phy);
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -3546,6 +3546,17 @@ mt7915_mcu_background_chain_ctrl(struct
+ 				 &req, sizeof(req), true);
+ }
+ 
++/* MT7981: the firmware leaves RX3 in the data path, take it out again */
++int mt7915_mcu_restore_rx_path(struct mt7915_phy *phy)
++{
++	if (!mt7915_mt7981_dedicated_cac_supported(phy) ||
++	    !test_bit(MT76_STATE_RUNNING, &phy->mt76->state) ||
++	    mt76_testmode_enabled(phy->mt76))
++		return 0;
++
++	return mt7915_mcu_set_chan_info(phy, MCU_EXT_CMD(SET_RX_PATH));
++}
++
+ int mt7915_mcu_rdd_background_enable(struct mt7915_phy *phy,
+ 				     struct cfg80211_chan_def *chandef)
+ {
+@@ -3561,8 +3572,12 @@ int mt7915_mcu_rdd_background_enable(str
+ 		if (err)
+ 			return err;
+ 
+-		return mt7915_mcu_background_chain_ctrl(phy, NULL,
++		err = mt7915_mcu_background_chain_ctrl(phy, NULL,
+ 				CH_SWITCH_BACKGROUND_SCAN_STOP);
++		if (err)
++			return err;
++
++		return mt7915_mcu_restore_rx_path(phy);
+ 	}
+ 
+ 	err = mt7915_mcu_background_chain_ctrl(phy, chandef,
+@@ -3632,10 +3647,12 @@ int mt7915_mcu_set_chan_info(struct mt79
+ 	}
+ #endif
+ 
+-	/* Keep two data streams while making RX3 available for radar. */
++	/* RX3 is for radar only. The firmware takes it at the START of the
++	 * background CAC: enabling it here first can leave the radio deaf.
++	 */
+ 	if (mt7915_mt7981_dedicated_cac_supported(phy) &&
+ 	    !mt76_testmode_enabled(phy->mt76))
+-		req.rx_path = GENMASK(2, 0);
++		req.rx_path = phy->mt76->antenna_mask;
+ 
+ 	if (mt76_connac_spe_idx(phy->mt76->antenna_mask) &&
+ 	    !mt76_testmode_enabled(phy->mt76))
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -775,6 +775,7 @@ int mt7915_mcu_set_wtbl_rx(struct mt7915
+ 			   bool enable);
+ int mt7915_set_channel(struct mt76_phy *mphy);
+ int mt7915_mcu_set_chan_info(struct mt7915_phy *phy, int cmd);
++int mt7915_mcu_restore_rx_path(struct mt7915_phy *phy);
+ int mt7915_mcu_set_adjacent_su(struct mt7915_phy *phy, bool enable);
+ int mt7915_mcu_set_tx(struct mt7915_dev *dev, struct ieee80211_vif *vif);
+ int mt7915_mcu_update_edca(struct mt7915_dev *dev, void *req);
