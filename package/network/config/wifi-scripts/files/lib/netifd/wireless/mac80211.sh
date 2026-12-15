@@ -87,6 +87,7 @@ drv_mac80211_init_device_config() {
 		dsss_cck_40 \
 		etxbfen \
 		itxbfen \
+		vht_1024qam \
 		amsdu
 }
 
@@ -204,7 +205,7 @@ mac80211_hostapd_setup_base() {
 		append base_cfg "acs_exclude_dfs=1" "$N"
 
 	json_get_vars noscan ht_coex vendor_vht min_tx_power:0 tx_burst obss_interval
-	json_get_vars etxbfen:1 itxbfen amsdu mu_onoff three_wire_enable
+	json_get_vars etxbfen:1 itxbfen vht_1024qam amsdu mu_onoff three_wire_enable
 	json_get_vars lpi_enable:0 sku_idx:0 beacon_dup:1
 	json_get_values ht_capab_list ht_capab
 	json_get_values channel_list channels
@@ -417,6 +418,7 @@ mac80211_hostapd_setup_base() {
 
 		append base_cfg "vht_oper_chwidth=$vht_oper_chwidth" "$N"
 		append base_cfg "vht_oper_centr_freq_seg0_idx=$vht_center_seg0" "$N"
+		[ "$hwmode" = "a" ] && [ -n "$vht_1024qam" ] && append base_cfg "vht_1024qam=$vht_1024qam" "$N"
 
 		cap_rx_stbc=$((($vht_cap >> 8) & 7))
 		[ "$rx_stbc" -lt "$cap_rx_stbc" ] && cap_rx_stbc="$rx_stbc"
