@@ -7,6 +7,7 @@
 #include <net/dsa.h>
 #include <net/pkt_cls.h>
 
+#include <linux/bitmap.h>
 #include <linux/hashtable.h>
 #include <linux/soc/realtek/otto_table.h>
 #include <linux/xarray.h>
@@ -56,36 +57,6 @@ typedef enum {
 	TRAP2MASTERCPU,
 	COPY2CPU,
 } action_type_t;
-
-struct rtldsa_93xx_lag_entry {
-	u32 trk_port0:6;
-	u32 trk_dev0:4;
-	u32 trk_port1:6;
-	u32 trk_dev1:4;
-	u32 trk_port2:6;
-	u32 trk_dev2:4;
-	u32 trk_port3:6;
-	u32 trk_dev3:4;
-	u32 trk_port4:6;
-	u32 trk_dev4:4;
-	u32 trk_port5:6;
-	u32 trk_dev5:4;
-	u32 trk_port6:6;
-	u32 trk_dev6:4;
-	u32 trk_port7:6;
-	u32 trk_dev7:4;
-	u32 sep_kwn_mc_en:1;
-	union {
-		// for rtl930x
-		u32 sep_dlf_bcast_en:1;
-		// for rtl931x
-		u32 sep_flood_en:1;
-	} flood_dlf_bcast;
-	u32 ip6_hash_mask_idx:1;
-	u32 ip4_hash_mask_idx:1;
-	u32 l2_hash_mask_idx:1;
-	u32 num_tx_candi:4;
-};
 
 struct otto_dsa_qdisc_stats {
 	u64 tx_bytes;
@@ -142,8 +113,12 @@ struct otto_dsa_port {
 	bool qinq:1;
 	bool bridged:1;
 	bool vlan_filtering:1;
+	/* Compared only: DSA frees its bridge before the driver hears of the leave */
+	const struct net_device *bridge_dev;
 	unsigned long rate_police_egress;
 	unsigned long rate_police_ingress;
+	unsigned long storm_bcast;
+	u32 storm_bcast_police;
 	unsigned long sample_cookie;
 	struct psample_group __rcu *sample_group;
 	u32 sample_rate;
@@ -151,6 +126,7 @@ struct otto_dsa_port {
 	u8 sample_user_cookie[TC_COOKIE_MAX_SIZE];
 	u8 sample_user_cookie_len;
 	u16 pie_rules;
+	u16 pie_bcast;
 	u8 ingress_mirrors;
 	u32 ets_handle;
 	u16 ets_children;
@@ -389,7 +365,6 @@ struct pie_rule {
 struct otto_dsa_cfg {
 	const struct dsa_switch_ops *switch_ops;
 	const struct phylink_mac_ops *phylink_mac_ops;
-	int stat_port_rst;
 	int stat_rst;
 	void (*stat_init)(struct otto_dsa_priv *priv);
 	int stat_port_std_mib;
@@ -411,7 +386,6 @@ struct otto_dsa_cfg {
 	 */
 	void (*stat_update_counters_atomically)(struct otto_dsa_priv *priv, int port);
 	unsigned long stat_counter_poll_interval;
-	int (*port_iso_ctrl)(int p);
 	void (*traffic_enable)(struct otto_dsa_priv *priv, int source, int dest);
 	void (*traffic_disable)(struct otto_dsa_priv *priv, int source, int dest);
 	void (*traffic_set)(struct otto_dsa_priv *priv, int source, u64 dest_matrix);
@@ -425,6 +399,7 @@ struct otto_dsa_cfg {
 	int imr_glb;
 	int n_counters;
 	int n_pie_blocks;
+	const struct otto_pie_cfg *pie;
 	/* PIE rule ID doubles as the LOG-table counter ID (RTL930x) */
 	bool pie_rule_id_is_log_counter;
 	/* The PIE takes ingress tc flower rules */
@@ -435,6 +410,9 @@ struct otto_dsa_cfg {
 	u8 port_ignore;
 	u8 l2_bucket_size;
 	u16 n_mst;
+	enum otto_table_id msti_tbl;
+	u8 msti_words;
+	u8 msti_port_offset;
 	enum otto_table_id l2_uc_tbl;
 	enum otto_table_id l2_cam_tbl;
 	/* An L3 next hop can name a CAM entry by its L2 index */
@@ -448,14 +426,9 @@ struct otto_dsa_cfg {
 	void (*vlan_tables_read)(u32 vlan, struct otto_vlan_info *info);
 	void (*vlan_set_tagged)(u32 vlan, struct otto_vlan_info *info);
 	void (*vlan_set_untagged)(u32 vlan, u64 portmask);
-	int (*vlan_profile_get)(struct otto_dsa_priv *priv, int index,
-				struct otto_vlan_profile *profile);
 	void (*vlan_profile_dump)(struct otto_dsa_priv *priv, int index);
 	void (*vlan_profile_setup)(struct otto_dsa_priv *priv, int profile);
-	void (*vlan_port_pvidmode_set)(struct otto_dsa_priv *priv, int port, enum pbvlan_type type,
-				       enum pbvlan_mode mode);
-	void (*vlan_port_pvid_set)(struct otto_dsa_priv *priv, int port, enum pbvlan_type type,
-				   int pvid);
+	void (*vlan_port_pvid_set)(struct otto_dsa_priv *priv, int port, u16 pvid);
 	void (*vlan_port_keep_tag_set)(struct otto_dsa_priv *priv, int port, bool keep_outer,
 				       bool keep_inner);
 	void (*vlan_set_egr_filter)(struct otto_dsa_priv *priv, int port, enum egr_filter state);
@@ -474,8 +447,6 @@ struct otto_dsa_cfg {
 					struct otto_l2_entry *e);
 	void (*l2_write_mcast_pmask)(int idx, u64 portmask);
 	void (*set_static_move_action)(struct otto_dsa_priv *priv, int port, bool forward);
-	int (*stp_get)(struct otto_dsa_priv *priv, u16 msti, int port);
-	void (*stp_set)(struct otto_dsa_priv *priv, u16 msti, int port, int state);
 	int mac_link_sts;
 	struct rtldsa_mac_force_mode_cfg mac_force_mode;
 	u32 mac_force_mode_eee_mask;
@@ -540,9 +511,7 @@ struct otto_dsa_cfg {
 	void (*vlan_fwd_on_inner)(struct otto_dsa_priv *priv, int port, bool is_set);
 	void (*vlan_qinq_setup)(struct otto_dsa_priv *priv);
 	void (*vlan_port_qinq_set)(struct otto_dsa_priv *priv, int port, bool enable);
-	void (*pie_init)(struct otto_dsa_priv *priv);
-	int (*pie_rule_read)(struct otto_dsa_priv *priv, int idx, struct  pie_rule *pr);
-	int (*pie_rule_write)(struct otto_dsa_priv *priv, int idx, struct pie_rule *pr);
+	int (*pie_init)(struct otto_dsa_priv *priv);
 	int (*pie_rule_add)(struct otto_dsa_priv *priv, struct pie_rule *rule);
 	void (*pie_rule_rm)(struct otto_dsa_priv *priv, struct pie_rule *rule);
 	void (*l2_learning_setup)(struct otto_dsa_priv *priv);
@@ -551,8 +520,6 @@ struct otto_dsa_cfg {
 	void (*set_receive_management_action)(struct otto_dsa_priv *priv, int port,
 					      rma_ctrl_t type, action_type_t action);
 	void (*led_init)(struct otto_dsa_priv *priv);
-	u32 (*get_egress_rate)(struct otto_dsa_priv *priv, int port);
-	int (*set_egress_rate)(struct otto_dsa_priv *priv, int port, u32 rate);
 	void (*qos_queue_sched_set)(struct otto_dsa_priv *priv, int port, int queue, u32 weight,
 				    bool strict);
 	int (*qos_red_set)(struct otto_dsa_priv *priv, int port,
@@ -562,6 +529,11 @@ struct otto_dsa_cfg {
 				    u64 rate_bytes_ps, u32 burst);
 	u32 tc_max_burst;
 	int sflow_ctrl;
+	void (*storm_init)(struct otto_dsa_priv *priv);
+	int (*storm_bcast_set)(struct otto_dsa_priv *priv, int port, u32 rate, u32 burst);
+	u32 storm_milli_pkts;
+	u32 storm_max_rate;
+	u32 storm_max_burst;
 	void (*qos_init)(struct otto_dsa_priv *priv);
 	int (*trk_mbr_ctr)(int group);
 	void (*lag_switch_init)(struct otto_dsa_priv *priv);
@@ -586,8 +558,8 @@ struct otto_dsa_cfg {
 					      u32 algomask);
 	void (*lag_set_local_group_id)(struct otto_dsa_priv *priv,
 				       int local_group, int global_group, bool valid);
-	void (*lag_write_data)(u32 data[], struct rtldsa_93xx_lag_entry *e);
-	void (*lag_fill_data)(u32 data[], struct rtldsa_93xx_lag_entry *e);
+	void (*lag_write_data)(u32 data[], struct otto_lag_93xx_entry *e);
+	void (*lag_fill_data)(u32 data[], struct otto_lag_93xx_entry *e);
 	void (*lag_set_local_port2group)(struct otto_dsa_priv *priv,
 					 int group, int port, bool valid);
 	void (*lag_set_port2group)(int group, int port, bool valid);
@@ -610,6 +582,7 @@ struct otto_dsa_priv {
 	int mirror_group_ports[4];
 	int mirror_group_flower[4];	/* flower rules mirroring through each group */
 	const struct otto_dsa_cfg *r;
+	const struct otto_pie_cfg *pie;
 	struct otto_l3_ctrl *l3_ctrl;
 	u64 irq_mask;
 	struct dentry *stats_dbgfs_dir;
@@ -645,7 +618,7 @@ struct otto_dsa_priv {
 	struct delayed_work drops_work;
 	struct workqueue_struct *wq;
 	bool eee_enabled;
-	unsigned long mc_group_bm[MAX_MC_GROUPS >> 5];
+	DECLARE_BITMAP(mc_group_bm, MAX_MC_GROUPS);
 	/**
 	 * @mc_lag_del: Per multicast group, the LAG members (bit) that already
 	 * asked to delete the entry. A bridge replays the deletion for every
@@ -655,9 +628,9 @@ struct otto_dsa_priv {
 	struct rhashtable tc_ht;
 	bool tc_initialized;
 	struct mutex tc_flow_lock;	/* Serializes tc flower add/del/stats */
-	unsigned long pie_use_bm[MAX_PIE_ENTRIES >> 5];
-	unsigned long octet_cntr_use_bm[MAX_COUNTERS >> 5];
-	unsigned long packet_cntr_use_bm[MAX_COUNTERS >> 4];
+	DECLARE_BITMAP(pie_use_bm, MAX_PIE_ENTRIES);
+	DECLARE_BITMAP(octet_cntr_use_bm, MAX_COUNTERS);
+	DECLARE_BITMAP(packet_cntr_use_bm, MAX_COUNTERS * 2);
 	u16 intf_mtus[MAX_INTF_MTUS];
 	int intf_mtu_count[MAX_INTF_MTUS];
 
@@ -697,10 +670,7 @@ struct fdb_update_work {
 
 int otto_dsa_fast_age(struct otto_dsa_priv *priv, int port, int vid);
 void rtldsa_port_fast_age(struct dsa_switch *ds, int port);
-int rtl83xx_port_is_under(const struct net_device *dev, struct otto_dsa_priv *priv);
-
-/* RTL930x-specific */
-u32 otto_l2_930x_hash(struct otto_dsa_priv *priv, u64 seed);
+int otto_dsa_port_from_netdev(const struct net_device *dev, struct otto_dsa_priv *priv);
 
 /*
  * TODO: The following functions are currently not in use. So compiler will complain if
