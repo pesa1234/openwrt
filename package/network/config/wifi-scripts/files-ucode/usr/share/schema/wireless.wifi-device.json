@@ -849,10 +849,6 @@
 			"maximum": 2,
 			"default": 2
 		},
-		"vht_1024qam": {
-			"description": "Send the vendor VHT 1024-QAM rates (VHT-MCS 10 and 11) on 5 GHz",
-			"type": "boolean"
-		},
 		"vht_link_adapt": {
 			"description": "TA supports link adaptation using VHT variant HT Control field",
 			"type": "number",

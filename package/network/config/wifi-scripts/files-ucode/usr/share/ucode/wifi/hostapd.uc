@@ -425,8 +425,6 @@ function device_htmode_append(config) {
 		]);
 		if (vendor_vht)
 			append('vendor_vht', true);
-		else if (config.band == '5g')
-			append('vht_1024qam', config.vht_1024qam);
 	}
 
 	/* 802.11ax */
