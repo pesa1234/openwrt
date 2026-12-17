@@ -1,0 +1,216 @@
+From: Andrea Pesaresi <andreapesaresi82@gmail.com>
+Date: Thu, 17 Dec 2026 20:00:00 +0100
+Subject: [PATCH] wifi: mt76: mt7915: count the discarded airtime samples
+
+The airtime of a station and the channel time of the survey come from
+firmware counters. A sample longer than the time since the last one is
+discarded, and only a dev_dbg() tells about it, which is compiled out
+without dynamic debug. A wrong airtime or channel load then looks like
+an idle station or channel.
+
+Count the discarded samples per station and per survey counter, with the
+value of the last one, and the resets of the station counters. Show them
+in the airtime_report debugfs file.
+
+Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
+---
+ mt7915/debugfs.c | 39 +++++++++++++++++++++++++++++++++++----
+ mt7915/mac.c     |  5 ++---
+ mt7915/mcu.c     | 32 ++++++++++++++++++--------------
+ mt7915/mt7915.h  | 17 +++++++++++++++++
+ 4 files changed, 72 insertions(+), 21 deletions(-)
+
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1402,20 +1402,50 @@ mt7915_twt_stats(struct seq_file *s, void *data)
+ /* mac80211 needs a report for every station at each poll, also with an
+  * airtime of 0, to drop the estimate of the frames that completed. A station
+  * that the firmware leaves out shows here with a growing age.
++ *
++ * A sample longer than the time since the last one is discarded, both of a
++ * station and of the channel time that the survey shows. last_us is the value
++ * of the last one; it is negative if a counter of the survey went backwards.
+  */
+ static int
+ mt7915_airtime_report(struct seq_file *s, void *data)
+ {
++	static const char * const survey_name[] = {
++		[MT7915_SURVEY_TX] = "tx",
++		[MT7915_SURVEY_BSS_RX] = "bss-rx",
++		[MT7915_SURVEY_RX] = "rx",
++		[MT7915_SURVEY_BUSY] = "busy",
++	};
+ 	struct mt7915_dev *dev = dev_get_drvdata(s->private);
+ 	unsigned long now = jiffies;
+-	int i;
++	int i, j;
+ 
+ 	seq_printf(s, "deferred report: %d\n",
+ 		   ieee80211_hw_check(mt76_hw(dev), DEFERRED_AIRTIME_REPORT));
+ 	seq_printf(s, "polls: %u failed: %u events: %u entries: %u\n",
+ 		   dev->airtime_stats.polls, dev->airtime_stats.poll_failed,
+ 		   dev->airtime_stats.events, dev->airtime_stats.entries);
+-	seq_puts(s, "station           band wcid   age_ms max_gap_ms    reports\n");
++	seq_printf(s, "discarded: %u resets: %u failed: %u\n",
++		   dev->airtime_stats.discarded, dev->airtime_stats.resets,
++		   dev->airtime_stats.reset_failed);
++
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.phys); i++) {
++		struct mt76_phy *mphy = dev->mt76.phys[i];
++		struct mt7915_phy *phy;
++
++		if (!mphy)
++			continue;
++
++		phy = mphy->priv;
++		seq_printf(s, "survey%d discarded/last_us:", i);
++		for (j = 0; j < ARRAY_SIZE(survey_name); j++)
++			seq_printf(s, " %s %u/%lld", survey_name[j],
++				   phy->survey_discarded[j].count,
++				   phy->survey_discarded[j].last);
++		seq_putc(s, '\n');
++	}
++
++	seq_puts(s, "station           band wcid   age_ms max_gap_ms    reports discarded    last_us\n");
+ 
+ 	rcu_read_lock();
+ 	for (i = 0; i < mt7915_wtbl_size(dev); i++) {
+@@ -1427,10 +1457,11 @@ mt7915_airtime_report(struct seq_file *s, void *data)
+ 			continue;
+ 
+ 		msta = (struct mt7915_sta *)sta->drv_priv;
+-		seq_printf(s, "%pM %4u %4u %8u %10u %10u\n",
++		seq_printf(s, "%pM %4u %4u %8u %10u %10u %9u %10u\n",
+ 			   sta->addr, wcid->phy_idx, wcid->idx,
+ 			   jiffies_to_msecs(now - msta->airtime_last_update),
+-			   msta->airtime_max_gap, msta->airtime_reports);
++			   msta->airtime_max_gap, msta->airtime_reports,
++			   msta->airtime_discarded, msta->airtime_last_discarded);
+ 	}
+ 	rcu_read_unlock();
+ 
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -94,11 +94,10 @@ void mt7915_mac_airtime_reset_work(struct work_struct *work)
+ 		if (idx >= mt7915_wtbl_size(dev))
+ 			continue;
+ 
++		dev->airtime_stats.resets++;
+ 		if (!mt7915_mac_wtbl_update(dev, idx,
+ 					      MT_WTBL_UPDATE_ADM_COUNT_CLEAR))
+-			dev_dbg_ratelimited(dev->mt76.dev,
+-					    "failed to reset airtime for WCID %lu\n",
+-					    idx);
++			dev->airtime_stats.reset_failed++;
+ 	}
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -800,6 +800,11 @@ mt7915_mcu_rx_all_sta_info_event(struct mt7915_dev *dev, struct sk_buff *skb)
+ 						prev_tx_airtime, prev_rx_airtime,
+ 						diff_tx_airtime, diff_rx_airtime);
+ 
++					msta->airtime_discarded++;
++					msta->airtime_last_discarded =
++						max(diff_tx_airtime, diff_rx_airtime);
++					dev->airtime_stats.discarded++;
++
+ 					if (diff_tx_airtime > max_airtime)
+ 						diff_tx_airtime = 0;
+ 					if (diff_rx_airtime > max_airtime)
+@@ -4191,7 +4196,8 @@ int mt7915_mcu_apply_tx_dpd(struct mt7915_phy *phy)
+ }
+ 
+ static void
+-mt7915_mcu_update_survey_counter(struct mt7915_dev *dev, const char *name,
++mt7915_mcu_update_survey_counter(struct mt7915_phy *phy,
++				 enum mt7915_survey_counter type,
+ 				 u64 *counter, u64 cur, u64 prev,
+ 				 u64 max_delta)
+ {
+@@ -4202,10 +4208,8 @@ mt7915_mcu_update_survey_counter(struct mt7915_dev *dev, const char *name,
+ 		return;
+ 	}
+ 
+-	dev_dbg_ratelimited(dev->mt76.dev,
+-			    "ignore survey %s spike: delta=%llu max=%llu\n",
+-			    name, (unsigned long long)delta,
+-			    (unsigned long long)max_delta);
++	phy->survey_discarded[type].count++;
++	phy->survey_discarded[type].last = delta;
+ }
+ 
+ int mt7915_mcu_get_chan_mib_info(struct mt7915_phy *phy, bool chan_switch)
+@@ -4292,15 +4296,15 @@ int mt7915_mcu_get_chan_mib_info(struct mt7915_phy *phy, bool chan_switch)
+ 	max_delta = elapsed > 0 ? elapsed : 0;
+ 	max_delta += 50000;
+ 
+-	mt7915_mcu_update_survey_counter(dev, "tx", &state->cc_tx, cc_tx,
+-					 state_ts->cc_tx, max_delta);
+-	mt7915_mcu_update_survey_counter(dev, "bss-rx", &state->cc_bss_rx,
+-					 cc_bss_rx, state_ts->cc_bss_rx,
+-					 max_delta);
+-	mt7915_mcu_update_survey_counter(dev, "rx", &state->cc_rx, cc_rx,
+-					 state_ts->cc_rx, max_delta);
+-	mt7915_mcu_update_survey_counter(dev, "busy", &state->cc_busy, cc_busy,
+-					 state_ts->cc_busy, max_delta);
++	mt7915_mcu_update_survey_counter(phy, MT7915_SURVEY_TX, &state->cc_tx,
++					 cc_tx, state_ts->cc_tx, max_delta);
++	mt7915_mcu_update_survey_counter(phy, MT7915_SURVEY_BSS_RX,
++					 &state->cc_bss_rx, cc_bss_rx,
++					 state_ts->cc_bss_rx, max_delta);
++	mt7915_mcu_update_survey_counter(phy, MT7915_SURVEY_RX, &state->cc_rx,
++					 cc_rx, state_ts->cc_rx, max_delta);
++	mt7915_mcu_update_survey_counter(phy, MT7915_SURVEY_BUSY, &state->cc_busy,
++					 cc_busy, state_ts->cc_busy, max_delta);
+ 
+ out:
+ 	state_ts->cc_tx = cc_tx;
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -111,6 +111,14 @@ enum mt7915_coredump_state {
+ 	MT7915_COREDUMP_AUTO,
+ };
+ 
++enum mt7915_survey_counter {
++	MT7915_SURVEY_TX,
++	MT7915_SURVEY_BSS_RX,
++	MT7915_SURVEY_RX,
++	MT7915_SURVEY_BUSY,
++	__MT7915_SURVEY_MAX,
++};
++
+ enum mt7915_txq_id {
+ 	MT7915_TXQ_FWDL = 16,
+ 	MT7915_TXQ_MCU_WM,
+@@ -168,6 +176,8 @@ struct mt7915_sta {
+ 	unsigned long airtime_last_update;
+ 	u32 airtime_reports;
+ 	u32 airtime_max_gap;
++	u32 airtime_discarded;
++	u32 airtime_last_discarded;
+ 	u16 airtime_idx;
+ 
+ 	int ack_signal;
+@@ -359,6 +369,10 @@ struct mt7915_phy {
+ 
+ 	struct mt76_mib_stats mib;
+ 	struct mt76_channel_state state_ts;
++	struct {
++		u32 count;
++		s64 last;
++	} survey_discarded[__MT7915_SURVEY_MAX];
+ 	struct delayed_work ipi_work;
+ 
+ 	/* stations to ask the firmware for their tx rate */
+@@ -467,6 +481,9 @@ struct mt7915_dev {
+ 		u32 poll_failed;
+ 		u32 events;
+ 		u32 entries;
++		u32 discarded;
++		u32 resets;
++		u32 reset_failed;
+ 	} airtime_stats;
+ 	bool deferred_airtime_report;
+ 
