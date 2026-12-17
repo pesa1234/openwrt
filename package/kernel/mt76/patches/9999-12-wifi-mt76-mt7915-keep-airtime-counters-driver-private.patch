@@ -1,6 +1,6 @@
 --- a/mt76.h
 +++ b/mt76.h
-@@ -372,16 +372,12 @@ struct mt76_sta_stats {
+@@ -383,16 +383,12 @@ struct mt76_sta_stats {
  	u32 tx_packets;		/* unit: MSDU */
  	u32 tx_retries;
  	u32 tx_failed;
@@ -19,7 +19,7 @@
  enum mt76_wcid_flags {
 --- a/mt7915/mcu.c
 +++ b/mt7915/mcu.c
-@@ -558,6 +558,7 @@ mt7915_mcu_rx_all_sta_info_event(struct
+@@ -688,6 +688,7 @@ mt7915_mcu_rx_all_sta_info_event(struct mt7915_dev *dev, struct sk_buff *skb)
  		bool clear;
  		struct mt76_wcid *wcid;
  		struct ieee80211_sta *sta;
@@ -27,11 +27,16 @@
  		u32 prev_tx_airtime, prev_rx_airtime, diff_tx_airtime, diff_rx_airtime;
  
  		switch (res->tag) {
-@@ -576,28 +577,29 @@ mt7915_mcu_rx_all_sta_info_event(struct
+@@ -709,28 +710,34 @@ mt7915_mcu_rx_all_sta_info_event(struct mt7915_dev *dev, struct sk_buff *skb)
  				rcu_read_unlock();
  				continue;
  			}
 +			msta = (struct mt7915_sta *)sta->drv_priv;
++			/* a station that moved to another entry has new counters */
++			if (msta->airtime_idx != wlan_idx) {
++				msta->airtime_idx = wlan_idx;
++				memset(msta->airtime_ac, 0, sizeof(msta->airtime_ac));
++			}
  
  			for (ac = IEEE80211_AC_VO; ac < IEEE80211_NUM_ACS; ++ac) {
  				u8 lmac_ac = mt76_connac_lmac_mapping(ac);
@@ -72,7 +77,8 @@
  						clear = true;
  
  						dev_dbg(dev->mt76.dev,
-@@ -605,7 +607,7 @@ mt7915_mcu_rx_all_sta_info_event(struct
+@@ -739,8 +746,8 @@ mt7915_mcu_rx_all_sta_info_event(struct mt7915_dev *dev, struct sk_buff *skb)
+ 							ac,
  							le32_to_cpu(res->airtime[i].tx[lmac_ac]),
  							le32_to_cpu(res->airtime[i].rx[lmac_ac]),
 -							wcid->stats.tx_airtime[ac],
@@ -82,7 +88,8 @@
  							prev_tx_airtime, prev_rx_airtime,
  							diff_tx_airtime, diff_rx_airtime,
  							clear);
-@@ -619,7 +621,7 @@ mt7915_mcu_rx_all_sta_info_event(struct
+@@ -753,8 +760,8 @@ mt7915_mcu_rx_all_sta_info_event(struct mt7915_dev *dev, struct sk_buff *skb)
+ 						ac,
  						le32_to_cpu(res->airtime[i].tx[lmac_ac]),
  						le32_to_cpu(res->airtime[i].rx[lmac_ac]),
 -						wcid->stats.tx_airtime[ac],

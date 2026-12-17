@@ -31,7 +31,7 @@ is off.
 ---
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -376,7 +376,10 @@ mt7915_mac_fill_rx(struct mt7915_dev *de
+@@ -386,7 +386,10 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
  		if (v0 & MT_PRXV_HT_AD_CODE)
  			status->enc_flags |= RX_ENC_FLAG_LDPC;
  
@@ -45,7 +45,7 @@ is off.
  		status->chain_signal[2] = to_rssi(MT_PRXV_RCPI2, v1);
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -527,6 +527,12 @@ int mt7915_set_channel(struct mt76_phy *
+@@ -557,6 +557,12 @@ int mt7915_set_channel(struct mt76_phy *mphy)
  	if (ret)
  		goto out;
  
@@ -60,7 +60,7 @@ is off.
  	mt7915_mac_cca_stats_reset(phy);
 --- a/mt7915/mcu.c
 +++ b/mt7915/mcu.c
-@@ -3546,6 +3546,17 @@ mt7915_mcu_background_chain_ctrl(struct
+@@ -3695,6 +3695,17 @@ mt7915_mcu_background_chain_ctrl(struct mt7915_phy *phy,
  				 &req, sizeof(req), true);
  }
  
@@ -78,7 +78,7 @@ is off.
  int mt7915_mcu_rdd_background_enable(struct mt7915_phy *phy,
  				     struct cfg80211_chan_def *chandef)
  {
-@@ -3561,8 +3572,12 @@ int mt7915_mcu_rdd_background_enable(str
+@@ -3710,8 +3721,12 @@ int mt7915_mcu_rdd_background_enable(struct mt7915_phy *phy,
  		if (err)
  			return err;
  
@@ -92,7 +92,7 @@ is off.
  	}
  
  	err = mt7915_mcu_background_chain_ctrl(phy, chandef,
-@@ -3632,10 +3647,12 @@ int mt7915_mcu_set_chan_info(struct mt79
+@@ -3781,10 +3796,12 @@ int mt7915_mcu_set_chan_info(struct mt7915_phy *phy, int cmd)
  	}
  #endif
  
@@ -109,8 +109,8 @@ is off.
  	    !mt76_testmode_enabled(phy->mt76))
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
-@@ -775,6 +775,7 @@ int mt7915_mcu_set_wtbl_rx(struct mt7915
- 			   bool enable);
+@@ -781,6 +781,7 @@ int mt7915_mcu_set_wtbl_pn(struct mt7915_dev *dev, struct mt76_wcid *wcid,
+ 			   u64 pn);
  int mt7915_set_channel(struct mt76_phy *mphy);
  int mt7915_mcu_set_chan_info(struct mt7915_phy *phy, int cmd);
 +int mt7915_mcu_restore_rx_path(struct mt7915_phy *phy);

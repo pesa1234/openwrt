@@ -20,7 +20,7 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
 
 --- a/mt76_connac.h
 +++ b/mt76_connac.h
-@@ -638,7 +638,7 @@ u16 mt76_connac2_mac_tx_rate_val(struct
+@@ -638,7 +638,7 @@ u16 mt76_connac2_mac_tx_rate_val(struct mt76_phy *mphy,
  				 struct ieee80211_bss_conf *conf,
  				 bool beacon, bool mcast);
  bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
@@ -31,8 +31,8 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  void mt76_connac2_mac_decode_he_radiotap(struct mt76_dev *dev,
 --- a/mt76_connac_mac.c
 +++ b/mt76_connac_mac.c
-@@ -628,7 +628,7 @@ void mt76_connac2_mac_write_txwi(struct
- EXPORT_SYMBOL_GPL(mt76_connac2_mac_write_txwi);
+@@ -731,7 +731,7 @@ static void mt76_connac2_tx_ba_start(struct ieee80211_sta *sta, u8 tid)
+ }
  
  bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
 -			       __le32 *txs_data)
@@ -40,17 +40,17 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  {
  	struct mt76_sta_stats *stats = &wcid->stats;
  	struct ieee80211_supported_band *sband;
-@@ -640,8 +640,7 @@ bool mt76_connac2_mac_fill_txs(struct mt
+@@ -743,8 +743,7 @@ bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
  	txs = le32_to_cpu(txs_data[0]);
  
  	/* PPDU based reporting */
--	if (mtk_wed_device_active(&dev->mmio.wed) &&
+-	if (mt76_is_mmio(dev) && mtk_wed_device_active(&dev->mmio.wed) &&
 -	    FIELD_GET(MT_TXS0_TXS_FORMAT, txs) > 1) {
 +	if (FIELD_GET(MT_TXS0_TXS_FORMAT, txs) > 1) {
  		stats->tx_bytes +=
  			le32_get_bits(txs_data[5], MT_TXS5_MPDU_TX_BYTE) -
  			le32_get_bits(txs_data[7], MT_TXS7_MPDU_RETRY_BYTE);
-@@ -662,6 +661,9 @@ bool mt76_connac2_mac_fill_txs(struct mt
+@@ -766,6 +765,9 @@ bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
  		}
  	}
  
@@ -60,7 +60,7 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  	txrate = FIELD_GET(MT_TXS0_TX_RATE, txs);
  
  	rate.mcs = FIELD_GET(MT_TX_RATE_IDX, txrate);
-@@ -771,7 +773,7 @@ bool mt76_connac2_mac_add_txs_skb(struct
+@@ -875,7 +877,7 @@ bool mt76_connac2_mac_add_txs_skb(struct mt76_dev *dev, struct mt76_wcid *wcid,
  			!!(info->flags & IEEE80211_TX_STAT_ACK);
  		info->status.rates[0].idx = -1;
  
@@ -71,7 +71,7 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  	mt76_tx_status_unlock(dev, &list);
 --- a/mt7915/init.c
 +++ b/mt7915/init.c
-@@ -571,8 +571,7 @@ mt7915_mac_init_band(struct mt7915_dev *
+@@ -571,8 +571,7 @@ mt7915_mac_init_band(struct mt7915_dev *dev, u8 band)
  	/* MT_TXD5_TX_STATUS_HOST (MPDU format) has higher priority than
  	 * MT_AGG_ACR_PPDU_TXS2H (PPDU format) even though ACR bit is set.
  	 */
@@ -80,10 +80,10 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
 +	mt76_set(dev, MT_AGG_ACR4(band), MT_AGG_ACR_PPDU_TXS2H);
  }
  
- static void
+ void mt7915_init_led_mux(struct mt7915_dev *dev)
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -761,17 +761,6 @@ int mt7915_tx_prepare_skb(struct mt76_de
+@@ -775,17 +775,6 @@ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
  	if (!wcid)
  		wcid = &dev->mt76.global_wcid;
  
@@ -101,7 +101,7 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  	t = (struct mt76_txwi_cache *)(txwi + mdev->drv->txwi_size);
  	t->skb = tx_info->skb;
  
-@@ -1020,7 +1009,7 @@ static void mt7915_mac_add_txs(struct mt
+@@ -1034,7 +1023,7 @@ static void mt7915_mac_add_txs(struct mt7915_dev *dev, void *data)
  	msta = container_of(wcid, struct mt7915_sta, wcid);
  
  	if (le32_get_bits(txs_data[0], MT_TXS0_TXS_FORMAT) == MT_TXS_PPDU_FMT)
@@ -112,7 +112,7 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -822,7 +822,6 @@ int mt7915_mac_sta_add(struct mt76_dev *
+@@ -875,7 +875,6 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
  	msta->wcid.sta_disabled = 1;
  	msta->wcid.idx = idx;
  	msta->wcid.phy_idx = ext_phy;
@@ -122,21 +122,22 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  	if (sta->tdls)
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
-@@ -157,7 +157,6 @@ struct mt7915_sta {
+@@ -159,7 +159,6 @@ struct mt7915_sta {
  	struct ewma_avg_signal avg_ack_signal;
  
  	unsigned long changed;
 -	unsigned long jiffies;
- 	u16 airtime_weight;
  	u8 conn_state;
+ 	u16 airtime_weight;
  
 --- a/tx.c
 +++ b/tx.c
-@@ -152,9 +152,8 @@ mt76_tx_status_skb_add(struct mt76_dev *
+@@ -152,10 +152,8 @@ mt76_tx_status_skb_add(struct mt76_dev *dev, struct mt76_wcid *wcid,
  
  	if (!(info->flags & (IEEE80211_TX_CTL_REQ_TX_STATUS |
  			     IEEE80211_TX_CTL_RATE_CTRL_PROBE))) {
--		if (mtk_wed_device_active(&dev->mmio.wed) &&
+-		if (mt76_is_mmio(dev) &&
+-		    mtk_wed_device_active(&dev->mmio.wed) &&
 -		    ((info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) ||
 -		     ieee80211_is_data(hdr->frame_control)))
 +		if (info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP ||

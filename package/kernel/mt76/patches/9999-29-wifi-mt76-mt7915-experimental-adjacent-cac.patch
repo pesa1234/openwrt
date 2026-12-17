@@ -11,7 +11,7 @@ Beacon continuity and RF radar detection still need hardware validation.
 ---
 --- a/mt7915/init.c
 +++ b/mt7915/init.c
-@@ -464,6 +464,10 @@ mt7915_init_wiphy(struct mt7915_phy *phy
+@@ -464,6 +464,10 @@ mt7915_init_wiphy(struct mt7915_phy *phy)
  		wiphy_ext_feature_set(wiphy,
  				      NL80211_EXT_FEATURE_RADAR_BACKGROUND);
  
@@ -24,7 +24,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  	ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -2357,6 +2357,38 @@ mt7915_dfs_init_radar_specs(struct mt791
+@@ -2368,6 +2368,38 @@ mt7915_dfs_init_radar_specs(struct mt7915_phy *phy)
  	return mt7915_mcu_set_pulse_th(dev, &radar_specs->pulse_th);
  }
  
@@ -65,7 +65,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  	struct mt7915_dev *dev = phy->dev;
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -402,12 +402,76 @@ static void mt7915_remove_interface(stru
+@@ -438,12 +438,76 @@ static void mt7915_remove_interface(struct ieee80211_hw *hw,
  	mt76_wcid_cleanup(&dev->mt76, &msta->wcid);
  }
  
@@ -142,7 +142,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  	if (dev->cal) {
  		ret = mt7915_mcu_apply_tx_dpd(phy);
  		if (ret)
-@@ -794,6 +858,8 @@ mt7915_start_ap(struct ieee80211_hw *hw,
+@@ -856,6 +920,8 @@ mt7915_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  	if (err)
  		goto out;
  	err = mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, false);
@@ -151,7 +151,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  out:
  	mutex_unlock(&dev->mt76.mutex);
  
-@@ -804,9 +870,16 @@ static void
+@@ -866,9 +932,16 @@ static void
  mt7915_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  	       struct ieee80211_bss_conf *link_conf)
  {
@@ -168,7 +168,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
  	mutex_unlock(&dev->mt76.mutex);
  }
-@@ -2150,6 +2223,49 @@ mt7915_set_radar_background(struct ieee8
+@@ -2267,6 +2340,49 @@ mt7915_set_radar_background(struct ieee80211_hw *hw,
  	int ret = -EINVAL;
  	bool running;
  
@@ -220,7 +220,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  	if (dev->mt76.region == NL80211_DFS_UNSET)
 --- a/mt7915/mcu.c
 +++ b/mt7915/mcu.c
-@@ -368,12 +368,27 @@ mt7915_mcu_rx_radar_detected(struct mt79
+@@ -368,12 +368,27 @@ mt7915_mcu_rx_radar_detected(struct mt7915_dev *dev, struct sk_buff *skb)
  {
  	struct mt76_phy *mphy = &dev->mt76.phy;
  	struct mt7915_phy *phy;
@@ -248,7 +248,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  	switch (r->rdd_idx) {
  	case MT_RDD_IDX_BAND0:
  		break;
-@@ -401,6 +416,12 @@ mt7915_mcu_rx_radar_detected(struct mt79
+@@ -401,6 +416,12 @@ mt7915_mcu_rx_radar_detected(struct mt7915_dev *dev, struct sk_buff *skb)
  	phy = (struct mt7915_phy *)mphy->priv;
  	chandef = &phy->mt76->chandef;
  
@@ -261,7 +261,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  	if (phy->rdd_hw_value == chandef->chan->hw_value) {
  		dev_dbg(dev->mt76.dev,
  			"%s: radar detection for channel=%u in progress, ignore r->rdd_idx=%d\n",
-@@ -3583,6 +3604,19 @@ int mt7915_mcu_set_chan_info(struct mt79
+@@ -3751,6 +3772,19 @@ int mt7915_mcu_set_chan_info(struct mt7915_phy *phy, int cmd)
  		req.center_ch2 = ieee80211_frequency_to_channel(freq2);
  	}
  
@@ -281,7 +281,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  	return mt76_mcu_send_msg(&dev->mt76, cmd, &req, sizeof(req), true);
  }
  
-@@ -5553,6 +5587,21 @@ int mt7915_set_muru_cfg(struct mt7915_ph
+@@ -5722,6 +5756,21 @@ int mt7915_set_muru_cfg(struct mt7915_phy *phy, u8 action, u8 val)
          }
  }
  
@@ -305,7 +305,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  	struct mt7915_dev *dev = phy->dev;
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
-@@ -343,6 +343,7 @@ struct mt7915_phy {
+@@ -345,6 +345,7 @@ struct mt7915_phy {
  	u8 slottime;
  
  	u16 rdd_hw_value;
@@ -313,7 +313,7 @@ Beacon continuity and RF radar detection still need hardware validation.
  
  	u32 trb_ts;
  
-@@ -417,6 +418,11 @@ struct mt7915_dev {
+@@ -419,6 +420,11 @@ struct mt7915_dev {
  	struct cfg80211_chan_def rdd2_chandef;
  	struct mt7915_phy *rdd2_phy;
  
@@ -325,15 +325,15 @@ Beacon continuity and RF radar detection still need hardware validation.
  	u16 chainmask;
  	u16 chainshift;
  	u32 hif_idx;
-@@ -732,6 +738,7 @@ int mt7915_mcu_set_wtbl_rx(struct mt7915
- 			   bool enable);
+@@ -739,6 +745,7 @@ int mt7915_mcu_set_wtbl_pn(struct mt7915_dev *dev, struct mt76_wcid *wcid,
+ 			   u64 pn);
  int mt7915_set_channel(struct mt76_phy *mphy);
  int mt7915_mcu_set_chan_info(struct mt7915_phy *phy, int cmd);
 +int mt7915_mcu_set_adjacent_su(struct mt7915_phy *phy, bool enable);
  int mt7915_mcu_set_tx(struct mt7915_dev *dev, struct ieee80211_vif *vif);
  int mt7915_mcu_update_edca(struct mt7915_dev *dev, void *req);
  int mt7915_mcu_set_fixed_rate_ctrl(struct mt7915_dev *dev,
-@@ -873,6 +880,9 @@ bool mt7915_rx_check(struct mt76_dev *md
+@@ -883,6 +890,9 @@ bool mt7915_rx_check(struct mt76_dev *mdev, void *data, int len);
  void mt7915_stats_work(struct work_struct *work);
  int mt76_dfs_start_rdd(struct mt7915_dev *dev, bool force);
  int mt7915_dfs_init_radar_detector(struct mt7915_phy *phy);

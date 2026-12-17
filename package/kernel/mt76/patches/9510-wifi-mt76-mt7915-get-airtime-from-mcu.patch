@@ -11,9 +11,51 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  mt7915/mt7915.h   |    1 +
  5 files changed, 117 insertions(+)
 
+--- a/mt76.h
++++ b/mt76.h
+@@ -383,12 +383,16 @@ struct mt76_sta_stats {
+ 	u32 tx_packets;		/* unit: MSDU */
+ 	u32 tx_retries;
+ 	u32 tx_failed;
++	u32 tx_total_mpdu_cnt;
++	u32 tx_failed_mpdu_cnt;
++	u32 tx_airtime[4];
+ 	/* WED RX */
+ 	u64 rx_bytes;
+ 	u32 rx_packets;
+ 	u32 rx_errors;
+ 	u32 rx_drops;
+ 	u64 last_rx_bytes;
++	u32 rx_airtime[4];
+ };
+ 
+ enum mt76_wcid_flags {
+@@ -1638,6 +1642,22 @@ static inline int mt76_decr(int val, int size)
+ 
+ u8 mt76_ac_to_hwq(u8 ac);
+ 
++static inline u8
++mt76_ac_to_tid(u8 ac)
++{
++	static const u8 ac_to_tid[] = {
++		[IEEE80211_AC_BE] = 0,
++		[IEEE80211_AC_BK] = 1,
++		[IEEE80211_AC_VI] = 4,
++		[IEEE80211_AC_VO] = 6
++	};
++
++	if (WARN_ON(ac >= IEEE80211_NUM_ACS))
++		return 0;
++
++	return ac_to_tid[ac];
++}
++
+ static inline struct ieee80211_txq *
+ mtxq_to_txq(struct mt76_txq *mtxq)
+ {
 --- a/mt76_connac_mcu.h
 +++ b/mt76_connac_mcu.h
-@@ -1089,6 +1089,7 @@ enum {
+@@ -1090,6 +1090,7 @@ enum {
  	MCU_EXT_EVENT_BCC_NOTIFY = 0x75,
  	MCU_EXT_EVENT_WF_RF_PIN_CTRL = 0x9a,
  	MCU_EXT_EVENT_MURU_CTRL = 0x9f,
@@ -21,7 +63,7 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  	MCU_EXT_EVENT_CSI_REPORT = 0xc2,
  };
  
-@@ -1335,6 +1336,7 @@ enum {
+@@ -1337,6 +1338,7 @@ enum {
  	MCU_EXT_CMD_PHY_STAT_INFO = 0xad,
  	/* for vendor csi and air monitor */
  	MCU_EXT_CMD_SMESH_CTRL = 0xae,
@@ -29,7 +71,7 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  	MCU_EXT_CMD_RX_STAT_USER_CTRL = 0xb3,
  	MCU_EXT_CMD_SET_QOS_MAP = 0xb4,
  	MCU_EXT_CMD_SET_CFG = 0xb7,
-@@ -1346,6 +1348,16 @@ enum {
+@@ -1348,6 +1350,16 @@ enum {
  	MCU_EXT_CMD_LPI_CTRL = 0xc8,
  };
  
@@ -46,7 +88,7 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  enum {
  	MCU_UNI_CMD_DEV_INFO_UPDATE = 0x01,
  	MCU_UNI_CMD_BSS_INFO_UPDATE = 0x02,
-@@ -1511,7 +1523,7 @@ enum UNI_ALL_STA_INFO_TAG {
+@@ -1514,7 +1526,7 @@ enum UNI_ALL_STA_INFO_TAG {
  	UNI_ALL_STA_TXRX_RATE,
  	UNI_ALL_STA_TX_STAT,
  	UNI_ALL_STA_TXRX_ADM_STAT,
@@ -57,7 +99,7 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  	UNI_ALL_STA_TXRX_MSDU_COUNT,
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -90,18 +90,9 @@ u32 mt7915_mac_wtbl_lmac_addr(struct mt7
+@@ -90,18 +90,9 @@ u32 mt7915_mac_wtbl_lmac_addr(struct mt7915_dev *dev, u16 wcid, u8 dw)
  
  static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
  {
@@ -74,20 +116,25 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  	LIST_HEAD(sta_poll_list);
 -	int i;
  
- 	spin_lock_bh(&dev->mt76.sta_poll_lock);
- 	list_splice_init(&dev->mt76.sta_poll_list, &sta_poll_list);
-@@ -110,7 +101,6 @@ static void mt7915_mac_sta_poll(struct m
  	rcu_read_lock();
+ 
+@@ -110,7 +101,6 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
  
  	while (true) {
 -		bool clear = false;
  		u32 addr, val;
  		u16 idx;
  		s8 rssi[4];
-@@ -128,62 +118,6 @@ static void mt7915_mac_sta_poll(struct m
+@@ -127,67 +117,7 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 		spin_unlock_bh(&dev->mt76.sta_poll_lock);
  
  		idx = msta->wcid.idx;
- 
+-		if (msta->airtime_idx != idx) {
+-			msta->airtime_idx = idx;
+-			memset(msta->airtime_ac, 0, sizeof(msta->airtime_ac));
+-		}
+-
 -		/* refresh peer's airtime reporting */
 -		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 20);
 -
@@ -113,7 +160,7 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
 -
 -			addr += 8;
 -		}
--
+ 
 -		if (clear) {
 -			mt7915_mac_wtbl_update(dev, idx,
 -					       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
@@ -147,7 +194,7 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  		rate = &msta->wcid.rate;
  		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 7);
  		val = mt76_rr(dev, addr);
-@@ -2258,11 +2192,14 @@ void mt7915_mac_work(struct work_struct
+@@ -2273,11 +2203,14 @@ void mt7915_mac_work(struct work_struct *work)
  {
  	struct mt7915_phy *phy;
  	struct mt76_phy *mphy;
@@ -162,7 +209,7 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  	mutex_lock(&mphy->dev->mutex);
  
  	mt76_update_survey(mphy);
-@@ -2276,6 +2213,8 @@ void mt7915_mac_work(struct work_struct
+@@ -2291,6 +2224,8 @@ void mt7915_mac_work(struct work_struct *work)
  
  		if (phy->dev->muru_debug)
  			mt7915_mcu_muru_debug_get(phy);
@@ -173,10 +220,11 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  		 * the MAC work of the first band running.
 --- a/mt7915/mcu.c
 +++ b/mt7915/mcu.c
-@@ -648,6 +648,104 @@ mt7915_mcu_rx_bss_acq_pkt_cnt(struct mt7
+@@ -647,6 +647,104 @@ mt7915_mcu_rx_bss_acq_pkt_cnt(struct mt7915_dev *dev, struct sk_buff * skb)
+ 	}
  }
  
- static void
++static void
 +mt7915_mcu_rx_all_sta_info_event(struct mt7915_dev *dev, struct sk_buff *skb)
 +{
 +	struct mt7915_mcu_all_sta_info_event *res;
@@ -274,11 +322,10 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
 +	}
 +}
 +
-+static void
+ static void
  mt7915_mcu_rx_ext_event(struct mt7915_dev *dev, struct sk_buff *skb)
  {
- 	struct mt76_connac2_mcu_rxd *rxd;
-@@ -693,6 +791,9 @@ mt7915_mcu_rx_ext_event(struct mt7915_de
+@@ -693,6 +791,9 @@ mt7915_mcu_rx_ext_event(struct mt7915_dev *dev, struct sk_buff *skb)
  	case MCU_EXT_EVENT_BSS_ACQ_PKT_CNT:
  		mt7915_mcu_rx_bss_acq_pkt_cnt(dev, skb);
  		break;
@@ -288,7 +335,7 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  	default:
  		break;
  	}
-@@ -725,6 +826,7 @@ void mt7915_mcu_rx_event(struct mt7915_d
+@@ -725,6 +826,7 @@ void mt7915_mcu_rx_event(struct mt7915_dev *dev, struct sk_buff *skb)
  	    rxd->ext_eid == MCU_EXT_EVENT_PS_SYNC ||
  	    rxd->ext_eid == MCU_EXT_EVENT_BCC_NOTIFY ||
  	    rxd->ext_eid == MCU_EXT_EVENT_BF_STATUS_READ ||
@@ -296,7 +343,7 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  	    !rxd->seq)
  		mt7915_mcu_rx_unsolicited_event(dev, skb);
  	else
-@@ -6045,3 +6147,16 @@ int mt7915_mcu_thermal_debug(struct mt79
+@@ -6208,3 +6310,16 @@ int mt7915_mcu_thermal_debug(struct mt7915_dev *dev, u8 mode, u8 action)
  	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(THERMAL_DEBUG), &req,
  				 sizeof(req), true);
  }
@@ -340,7 +387,7 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  					 sizeof(struct bss_info_bcn) +	\
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
-@@ -769,6 +769,7 @@ int mt7915_mcu_set_thermal_throttling(st
+@@ -778,6 +778,7 @@ int mt7915_mcu_set_thermal_throttling(struct mt7915_phy *phy, u8 state);
  int mt7915_mcu_set_thermal_protect(struct mt7915_phy *phy);
  int mt7915_mcu_get_rx_rate(struct mt7915_phy *phy, struct ieee80211_vif *vif,
  			   struct ieee80211_sta *sta, struct rate_info *rate);
@@ -348,45 +395,3 @@ Subject: [PATCH] [mt76] mt7915 MCU event airtime
  int mt7915_mcu_rdd_background_enable(struct mt7915_phy *phy,
  				     struct cfg80211_chan_def *chandef);
  int mt7915_mcu_wed_wa_tx_stats(struct mt7915_dev *dev, u16 wcid);
---- a/mt76.h
-+++ b/mt76.h
-@@ -383,12 +383,16 @@ struct mt76_sta_stats {
- 	u32 tx_packets;		/* unit: MSDU */
- 	u32 tx_retries;
- 	u32 tx_failed;
-+	u32 tx_total_mpdu_cnt;
-+	u32 tx_failed_mpdu_cnt;
-+	u32 tx_airtime[4];
- 	/* WED RX */
- 	u64 rx_bytes;
- 	u32 rx_packets;
- 	u32 rx_errors;
- 	u32 rx_drops;
- 	u64 last_rx_bytes;
-+	u32 rx_airtime[4];
- };
- 
- enum mt76_wcid_flags {
-@@ -1633,6 +1637,22 @@ static inline int mt76_decr(int val, int
- 
- u8 mt76_ac_to_hwq(u8 ac);
- 
-+static inline u8
-+mt76_ac_to_tid(u8 ac)
-+{
-+	static const u8 ac_to_tid[] = {
-+		[IEEE80211_AC_BE] = 0,
-+		[IEEE80211_AC_BK] = 1,
-+		[IEEE80211_AC_VI] = 4,
-+		[IEEE80211_AC_VO] = 6
-+	};
-+
-+	if (WARN_ON(ac >= IEEE80211_NUM_ACS))
-+		return 0;
-+
-+	return ac_to_tid[ac];
-+}
-+
- static inline struct ieee80211_txq *
- mtxq_to_txq(struct mt76_txq *mtxq)
- {

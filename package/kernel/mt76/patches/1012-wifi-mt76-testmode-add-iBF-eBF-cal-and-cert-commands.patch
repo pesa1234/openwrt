@@ -26,7 +26,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
 
 --- a/mt76.h
 +++ b/mt76.h
-@@ -909,6 +909,7 @@ struct mt76_testmode_data {
+@@ -914,6 +914,7 @@ struct mt76_testmode_data {
  
  	struct list_head tm_entry_list;
  	struct mt76_wcid *cur_entry;
@@ -34,7 +34,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	u8 entry_num;
  	union {
  		struct mt76_testmode_entry_data ed;
-@@ -937,6 +938,9 @@ struct mt76_testmode_data {
+@@ -942,6 +943,9 @@ struct mt76_testmode_data {
  
  	u8 txbf_act;
  	u16 txbf_param[8];
@@ -46,7 +46,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	u32 tx_queued;
 --- a/mt76_connac_mcu.c
 +++ b/mt76_connac_mcu.c
-@@ -2960,6 +2960,9 @@ int mt76_connac_mcu_bss_basic_tlv(struct
+@@ -3016,6 +3016,9 @@ int mt76_connac_mcu_bss_basic_tlv(struct sk_buff *skb,
  	u32 type = vif->p2p ? NETWORK_P2P : NETWORK_INFRA;
  	struct bss_info_basic *bss;
  	struct tlv *tlv;
@@ -56,7 +56,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  	tlv = mt76_connac_mcu_add_tlv(skb, BSS_INFO_BASIC, sizeof(*bss));
  	bss = (struct bss_info_basic *)tlv;
-@@ -3019,6 +3022,10 @@ int mt76_connac_mcu_bss_basic_tlv(struct
+@@ -3075,6 +3078,10 @@ int mt76_connac_mcu_bss_basic_tlv(struct sk_buff *skb,
  		bss->dtim_period = vif->bss_conf.dtim_period;
  		bss->phy_mode = mt76_connac_get_phy_mode(phy, vif,
  							 chandef->chan->band, NULL);
@@ -69,7 +69,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	}
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -750,8 +750,10 @@ mt7915_mac_write_txwi_tm(struct mt7915_p
+@@ -764,8 +764,10 @@ mt7915_mac_write_txwi_tm(struct mt7915_phy *phy, __le32 *txwi,
  		val |= MT_TXD6_LDPC;
  
  	txwi[3] &= ~cpu_to_le32(MT_TXD3_SN_VALID);
@@ -83,8 +83,8 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  #endif
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -203,47 +203,37 @@ static void mt7915_init_bitrate_mask(str
- 	}
+@@ -233,47 +233,37 @@ static int mt7915_wcid_alloc(struct mt7915_dev *dev, int size)
+ 	return idx;
  }
  
 -static int mt7915_add_interface(struct ieee80211_hw *hw,
@@ -143,7 +143,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  	dev->mt76.vif_mask |= BIT_ULL(mvif->mt76.idx);
  	phy->omac_mask |= BIT_ULL(mvif->mt76.omac_idx);
-@@ -296,22 +286,40 @@ static int mt7915_add_interface(struct i
+@@ -326,22 +316,40 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
  	mt7915_mcu_add_bss_info(phy, vif, true);
  	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, true);
  
@@ -193,7 +193,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
 --- a/mt7915/mcu.c
 +++ b/mt7915/mcu.c
-@@ -680,10 +680,12 @@ mt7915_mcu_rx_ext_event(struct mt7915_de
+@@ -680,10 +680,12 @@ mt7915_mcu_rx_ext_event(struct mt7915_dev *dev, struct sk_buff *skb)
  	case MCU_EXT_EVENT_WA_TX_STAT:
  		mt7915_mcu_rx_wa_tx_stat(dev, skb);
  		break;
@@ -208,7 +208,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	case MCU_EXT_EVENT_RF_TEST:
  		mt7915_tm_rf_test_event(dev, skb);
  		break;
-@@ -975,11 +977,23 @@ int mt7915_mcu_add_bss_info(struct mt791
+@@ -975,11 +977,23 @@ int mt7915_mcu_add_bss_info(struct mt7915_phy *phy,
  	if (enable)
  		mt76_connac_mcu_bss_omac_tlv(skb, vif);
  
@@ -235,7 +235,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  	if (enable) {
  		mt7915_mcu_bss_rfch_tlv(skb, vif, phy);
-@@ -4387,6 +4401,7 @@ int mt7915_mcu_set_vow_band(struct mt791
+@@ -4550,6 +4564,7 @@ int mt7915_mcu_set_vow_band(struct mt7915_dev *dev, struct mt7915_vif *mvif)
  
  int mt7915_mcu_set_txbf(struct mt7915_dev *dev, u8 action)
  {
@@ -243,7 +243,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	struct {
  		u8 action;
  		union {
-@@ -4413,7 +4428,6 @@ int mt7915_mcu_set_txbf(struct mt7915_de
+@@ -4576,7 +4591,6 @@ int mt7915_mcu_set_txbf(struct mt7915_dev *dev, u8 action)
  		.action = action,
  	};
  
@@ -251,7 +251,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	switch (action) {
  	case MT_BF_SOUNDING_ON:
  		req.snd.snd_mode = MT_BF_PROCESSING;
-@@ -5528,6 +5542,9 @@ int mt7915_mcu_set_txbf_sound_info(struc
+@@ -5691,6 +5705,9 @@ int mt7915_mcu_set_txbf_sound_info(struct mt7915_phy *phy, u8 action,
  		req.he_opt = v2;
  		req.glo_opt = v3;
  		break;
@@ -473,7 +473,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	[AGG_AWSCR0]		= 0x030,
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
-@@ -348,7 +348,6 @@ struct mt7915_phy {
+@@ -350,7 +350,6 @@ struct mt7915_phy {
  
  		u8 spe_idx;
  
@@ -481,7 +481,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  		bool bf_ever_en;
  	} test;
  #endif
-@@ -476,7 +475,7 @@ struct mt7915_dev {
+@@ -477,7 +476,7 @@ struct mt7915_dev {
  	void __iomem *dcm;
  	void __iomem *sku;
  
@@ -490,7 +490,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	struct {
  		void *txbf_phase_cal;
  		void *txbf_pfmu_data;
-@@ -656,6 +655,7 @@ int mt7915_dma_reset(struct mt7915_dev *
+@@ -657,6 +656,7 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force);
  int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset);
  int mt7915_txbf_init(struct mt7915_dev *dev);
  void mt7915_init_txpower(struct mt7915_phy *phy);
@@ -498,7 +498,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  void mt7915_reset(struct mt7915_dev *dev);
  void mt7915_mac_full_reset_queue(struct mt7915_dev *dev);
  int mt7915_run(struct ieee80211_hw *hw);
-@@ -760,10 +760,12 @@ int mt7915_mcu_fw_dbg_ctrl(struct mt7915
+@@ -769,10 +769,12 @@ int mt7915_mcu_fw_dbg_ctrl(struct mt7915_dev *dev, u32 module, u8 level);
  int mt7915_mcu_fw_debug_set(struct mt7915_dev *dev, u8 type, bool load);
  void mt7915_mcu_rx_event(struct mt7915_dev *dev, struct sk_buff *skb);
  void mt7915_mcu_exit(struct mt7915_dev *dev);
@@ -513,7 +513,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  static inline u16 mt7915_wtbl_size(struct mt7915_dev *dev)
  {
  	return is_mt7915(&dev->mt76) ? MT7915_WTBL_SIZE : MT7916_WTBL_SIZE;
-@@ -903,4 +905,10 @@ enum {
+@@ -913,4 +915,10 @@ enum {
  
  #endif
  
@@ -526,7 +526,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  #endif
 --- a/mt7915/mtk_debugfs.c
 +++ b/mt7915/mtk_debugfs.c
-@@ -2888,6 +2888,36 @@ mt7915_txpower_level_set(void *data, u64
+@@ -2888,6 +2888,36 @@ mt7915_txpower_level_set(void *data, u64 val)
  DEFINE_DEBUGFS_ATTRIBUTE(fops_txpower_level, NULL,
  			 mt7915_txpower_level_set, "%lld\n");
  
@@ -563,7 +563,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  /* usage: echo 0x[arg3][arg2][arg1] > fw_wa_set */
  static int
  mt7915_wa_set(void *data, u64 val)
-@@ -3777,6 +3807,11 @@ int mt7915_mtk_init_debugfs(struct mt791
+@@ -3777,6 +3807,11 @@ int mt7915_mtk_init_debugfs(struct mt7915_phy *phy, struct dentry *dir)
  	debugfs_create_file("txpower_level", 0400, dir, dev,
  			    &fops_txpower_level);
  
@@ -589,7 +589,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  int mt7915_mcu_set_txpower_level(struct mt7915_phy *phy, u8 drop_level)
  {
-@@ -49,3 +50,247 @@ int mt7915_mcu_set_txpower_level(struct
+@@ -49,3 +50,247 @@ int mt7915_mcu_set_txpower_level(struct mt7915_phy *phy, u8 drop_level)
  				 MCU_EXT_CMD(TX_POWER_FEATURE_CTRL), &req,
  				 sizeof(req), true);
  }
@@ -868,7 +868,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  static u8 mt7915_tm_chan_bw(enum nl80211_chan_width width)
  {
-@@ -94,6 +96,25 @@ mt7915_tm_check_antenna(struct mt7915_ph
+@@ -94,6 +96,25 @@ mt7915_tm_check_antenna(struct mt7915_phy *phy)
  	return 0;
  }
  
@@ -894,7 +894,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  static void
  mt7915_tm_update_channel(struct mt7915_phy *phy)
  {
-@@ -294,17 +315,33 @@ mt7915_tm_add_txbf(struct mt7915_phy *ph
+@@ -294,17 +315,33 @@ mt7915_tm_add_txbf(struct mt7915_phy *phy, struct ieee80211_vif *vif,
  	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
  	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
  	struct mt7915_dev *dev = phy->dev;
@@ -904,13 +904,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	struct tlv *tlv;
 -	u8 ndp_rate;
 +	u8 ndp_rate, ndpa_rate, rept_poll_rate, bf_bw;
- 
--	if (nr == 1)
--		ndp_rate = 8;
--	else if (nr == 2)
--		ndp_rate = 16;
--	else
--		ndp_rate = 24;
++
 +	if (td->tx_rate_mode == MT76_TM_TX_MODE_HE_SU) {
 +		rept_poll_rate = 0x49;
 +		ndpa_rate = 0x49;
@@ -929,13 +923,19 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
 +		else
 +			ndp_rate = 24;
 +	}
-+
+ 
+-	if (nr == 1)
+-		ndp_rate = 8;
+-	else if (nr == 2)
+-		ndp_rate = 16;
+-	else
+-		ndp_rate = 24;
 +	/* BF use CMD_CBW instead of TM_CBW */
 +	bf_bw = mt76_connac_chan_bw(&phy->mt76->chandef);
  
  	skb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76,
  					    &msta->wcid);
-@@ -320,8 +357,11 @@ mt7915_tm_add_txbf(struct mt7915_phy *ph
+@@ -320,8 +357,11 @@ mt7915_tm_add_txbf(struct mt7915_phy *phy, struct ieee80211_vif *vif,
  	bf->ncol = nc;
  	bf->nrow = nr;
  	bf->ndp_rate = ndp_rate;
@@ -948,7 +948,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  	if (ebf) {
  		bf->mem[0].row = 0;
-@@ -374,11 +414,8 @@ mt7915_tm_entry_add(struct mt7915_phy *p
+@@ -374,11 +414,8 @@ mt7915_tm_entry_add(struct mt7915_phy *phy, u8 aid)
  	}
  
  	memcpy(sta->addr, ed->addr[0], ETH_ALEN);
@@ -962,7 +962,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  	if (td->tx_rate_mode >= MT76_TM_TX_MODE_HT)
  		memcpy(&sta->deflink.ht_cap, &sband->ht_cap, sizeof(sta->deflink.ht_cap));
-@@ -403,6 +440,14 @@ mt7915_tm_entry_add(struct mt7915_phy *p
+@@ -403,6 +440,14 @@ mt7915_tm_entry_add(struct mt7915_phy *phy, u8 aid)
  	list_add_tail(&msta->wcid.list, &td->tm_entry_list);
  	td->entry_num++;
  
@@ -977,7 +977,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	return 0;
  }
  
-@@ -472,7 +517,7 @@ mt7915_tm_update_entry(struct mt7915_phy
+@@ -472,7 +517,7 @@ mt7915_tm_update_entry(struct mt7915_phy *phy)
  	struct mt76_testmode_entry_data *ed, tmp;
  	struct mt76_wcid *wcid, *last;
  
@@ -986,7 +986,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  		return;
  
  	memcpy(&tmp, &td->ed, sizeof(tmp));
-@@ -493,20 +538,30 @@ mt7915_tm_update_entry(struct mt7915_phy
+@@ -493,20 +538,30 @@ mt7915_tm_update_entry(struct mt7915_phy *phy)
  static int
  mt7915_tm_txbf_init(struct mt7915_phy *phy, u16 *val)
  {
@@ -1020,7 +1020,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  					 MAX_PHASE_GROUP_NUM,
  					 GFP_KERNEL);
  		if (!phase_cal)
-@@ -516,7 +571,10 @@ mt7915_tm_txbf_init(struct mt7915_phy *p
+@@ -516,7 +571,10 @@ mt7915_tm_txbf_init(struct mt7915_phy *phy, u16 *val)
  	}
  
  	if (!dev->test.txbf_pfmu_data) {
@@ -1032,7 +1032,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  		if (!pfmu_data)
  			return -ENOMEM;
  
-@@ -525,21 +583,77 @@ mt7915_tm_txbf_init(struct mt7915_phy *p
+@@ -525,21 +583,77 @@ mt7915_tm_txbf_init(struct mt7915_phy *phy, u16 *val)
  
  	if (!dev->test.txbf_pfmu_tag) {
  		pfmu_tag = devm_kzalloc(dev->mt76.dev,
@@ -1116,7 +1116,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  	return mt7915_tm_set_trx(phy, TM_MAC_TX, true);
  }
-@@ -566,8 +680,7 @@ mt7915_tm_txbf_phase_comp(struct mt7915_
+@@ -566,8 +680,7 @@ mt7915_tm_txbf_phase_comp(struct mt7915_phy *phy, u16 *val)
  		.read_from_e2p = val[3],
  		.disable = val[4],
  	};
@@ -1126,10 +1126,11 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  	wait_event_timeout(dev->mt76.tx_wait, phase[val[2]].status != 0, HZ);
  	memcpy(req.buf, &phase[val[2]].phase, sizeof(req.buf));
-@@ -581,31 +694,8 @@ mt7915_tm_txbf_phase_comp(struct mt7915_
+@@ -580,32 +693,9 @@ mt7915_tm_txbf_phase_comp(struct mt7915_phy *phy, u16 *val)
+ 				 sizeof(req), true);
  }
  
- static int
+-static int
 -mt7915_tm_txbf_profile_tag_read(struct mt7915_phy *phy, u8 pfmu_idx)
 -{
 -	struct mt7915_dev *dev = phy->dev;
@@ -1152,7 +1153,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
 -				 sizeof(req), true);
 -}
 -
--static int
+ static int
  mt7915_tm_txbf_profile_tag_write(struct mt7915_phy *phy, u8 pfmu_idx,
 -				 struct mt7915_tm_pfmu_tag *tag)
 +				 struct mt7915_pfmu_tag *tag)
@@ -1168,7 +1169,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	struct mt7915_dev *dev = phy->dev;
  	struct {
  		u8 category;
-@@ -662,14 +750,15 @@ static int mt7915_tm_txbf_set_rate(struc
+@@ -662,14 +750,15 @@ static int mt7915_tm_txbf_set_rate(struct mt7915_phy *phy,
  {
  	struct mt7915_dev *dev = phy->dev;
  	struct mt76_testmode_entry_data *ed = mt76_testmode_entry_data(phy->mt76, wcid);
@@ -1186,7 +1187,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	rate.nss = ed->tx_rate_nss;
  	rate.mcs = ed->tx_rate_idx;
  	rate.ldpc = (rate.bw || ed->tx_rate_ldpc) * GENMASK(2, 0);
-@@ -683,13 +772,14 @@ mt7915_tm_txbf_set_tx(struct mt7915_phy
+@@ -683,13 +772,14 @@ mt7915_tm_txbf_set_tx(struct mt7915_phy *phy, u16 *val)
  {
  	bool bf_on = val[0], update = val[3];
  	/* u16 wlan_idx = val[2]; */
@@ -1203,7 +1204,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  		tag->t1.invalid_prof = false;
  		mt7915_tm_txbf_profile_tag_write(phy, 2, tag);
  
-@@ -704,7 +794,7 @@ mt7915_tm_txbf_set_tx(struct mt7915_phy
+@@ -704,7 +794,7 @@ mt7915_tm_txbf_set_tx(struct mt7915_phy *phy, u16 *val)
  		} else {
  			phy->test.bf_ever_en = false;
  
@@ -1212,7 +1213,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  			tag->t1.invalid_prof = true;
  			mt7915_tm_txbf_profile_tag_write(phy, 2, tag);
  		}
-@@ -719,6 +809,7 @@ mt7915_tm_txbf_set_tx(struct mt7915_phy
+@@ -719,6 +809,7 @@ mt7915_tm_txbf_set_tx(struct mt7915_phy *phy, u16 *val)
  static int
  mt7915_tm_txbf_profile_update(struct mt7915_phy *phy, u16 *val, bool ebf)
  {
@@ -1220,7 +1221,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	static const u8 mode_to_lm[] = {
  		[MT76_TM_TX_MODE_CCK] = 0,
  		[MT76_TM_TX_MODE_OFDM] = 0,
-@@ -732,7 +823,8 @@ mt7915_tm_txbf_profile_update(struct mt7
+@@ -732,7 +823,8 @@ mt7915_tm_txbf_profile_update(struct mt7915_phy *phy, u16 *val, bool ebf)
  	struct mt76_testmode_data *td = &phy->mt76->test;
  	struct mt76_wcid *wcid;
  	struct ieee80211_vif *vif = phy->monitor_vif;
@@ -1230,17 +1231,18 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	u8 pfmu_idx = val[0], nc = val[2], nr;
  	bool is_atenl = val[6];
  	int ret;
-@@ -750,18 +842,22 @@ mt7915_tm_txbf_profile_update(struct mt7
+@@ -750,18 +842,22 @@ mt7915_tm_txbf_profile_update(struct mt7915_phy *phy, u16 *val, bool ebf)
  	tag->t1.nr = nr;
  	tag->t1.nc = nc;
  	tag->t1.invalid_prof = true;
-+	tag->t1.data_bw = mt76_connac_chan_bw(&phy->mt76->chandef);
-+	tag->t2.se_idx = td->tx_spe_idx;
- 
+-
 -	tag->t1.snr_sts4 = 0xc0;
 -	tag->t1.snr_sts5 = 0xff;
 -	tag->t1.snr_sts6 = 0xff;
 -	tag->t1.snr_sts7 = 0xff;
++	tag->t1.data_bw = mt76_connac_chan_bw(&phy->mt76->chandef);
++	tag->t2.se_idx = td->tx_spe_idx;
++
 +	if (is_atenl) {
 +		tag->t1.snr_sts4 = 0xc0;
 +		tag->t1.snr_sts5 = 0xff;
@@ -1258,7 +1260,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	} else {
  		tag->t1.row_id1 = 4;
  		tag->t1.row_id2 = 5;
-@@ -782,6 +878,20 @@ mt7915_tm_txbf_profile_update(struct mt7
+@@ -782,6 +878,20 @@ mt7915_tm_txbf_profile_update(struct mt7915_phy *phy, u16 *val, bool ebf)
  	if (ret)
  		return ret;
  
@@ -1279,7 +1281,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	if (!ebf && is_atenl)
  		return mt7915_tm_txbf_apply_tx(phy, 1, false, true, true);
  
-@@ -799,7 +909,7 @@ mt7915_tm_txbf_phase_cal(struct mt7915_p
+@@ -799,7 +909,7 @@ mt7915_tm_txbf_phase_cal(struct mt7915_phy *phy, u16 *val)
  		u8 category;
  		u8 group_l_m_n;
  		u8 group;
@@ -1288,7 +1290,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  		u8 cal_type;
  		u8 lna_gain_level;
  		u8 _rsv[2];
-@@ -807,12 +917,12 @@ mt7915_tm_txbf_phase_cal(struct mt7915_p
+@@ -807,12 +917,12 @@ mt7915_tm_txbf_phase_cal(struct mt7915_phy *phy, u16 *val)
  		.category = MT_BF_PHASE_CAL,
  		.group = val[0],
  		.group_l_m_n = val[1],
@@ -1304,7 +1306,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  	phase[req.group].status = 0;
  
-@@ -820,53 +930,10 @@ mt7915_tm_txbf_phase_cal(struct mt7915_p
+@@ -820,53 +930,10 @@ mt7915_tm_txbf_phase_cal(struct mt7915_phy *phy, u16 *val)
  				 sizeof(req), true);
  }
  
@@ -1359,7 +1361,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	struct mt76_testmode_data *td = &phy->mt76->test;
  	u8 nss = hweight8(td->tx_antenna_mask);
  	u16 pfmu_idx = val[0];
-@@ -876,9 +943,9 @@ mt7915_tm_txbf_profile_update_all(struct
+@@ -876,9 +943,9 @@ mt7915_tm_txbf_profile_update_all(struct mt7915_phy *phy, u16 *val)
  	u16 angle31 = val[4];
  	u16 angle41 = val[5];
  	s16 phi11 = 0, phi21 = 0, phi31 = 0;
@@ -1371,7 +1373,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  		return -EINVAL;
  
  	if (nss == 2) {
-@@ -892,7 +959,7 @@ mt7915_tm_txbf_profile_update_all(struct
+@@ -892,7 +959,7 @@ mt7915_tm_txbf_profile_update_all(struct mt7915_phy *phy, u16 *val)
  		phi31 = (s16)(angle41 - angle31);
  	}
  
@@ -1380,7 +1382,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	pfmu_data = &pfmu_data[subc_id];
  
  	if (subc_id < 32)
-@@ -902,21 +969,21 @@ mt7915_tm_txbf_profile_update_all(struct
+@@ -902,21 +969,21 @@ mt7915_tm_txbf_profile_update_all(struct mt7915_phy *phy, u16 *val)
  	pfmu_data->phi11 = cpu_to_le16(phi11);
  	pfmu_data->phi21 = cpu_to_le16(phi21);
  	pfmu_data->phi31 = cpu_to_le16(phi31);
@@ -1405,7 +1407,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  		return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION),
  					 &req, sizeof(req), true);
-@@ -928,7 +995,7 @@ mt7915_tm_txbf_profile_update_all(struct
+@@ -928,7 +995,7 @@ mt7915_tm_txbf_profile_update_all(struct mt7915_phy *phy, u16 *val)
  static int
  mt7915_tm_txbf_e2p_update(struct mt7915_phy *phy)
  {
@@ -1414,7 +1416,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	struct mt7915_dev *dev = phy->dev;
  	u8 *eeprom = dev->mt76.eeprom.data;
  	u16 offset;
-@@ -938,7 +1005,7 @@ mt7915_tm_txbf_e2p_update(struct mt7915_
+@@ -938,7 +1005,7 @@ mt7915_tm_txbf_e2p_update(struct mt7915_phy *phy)
  	is_7976 = mt7915_check_adie(dev, false) || is_mt7916(&dev->mt76);
  	offset = is_7976 ? 0x60a : 0x651;
  
@@ -1423,10 +1425,11 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	for (i = 0; i < MAX_PHASE_GROUP_NUM; i++) {
  		p = &phase[i];
  
-@@ -954,16 +1021,74 @@ mt7915_tm_txbf_e2p_update(struct mt7915_
+@@ -953,17 +1020,75 @@ mt7915_tm_txbf_e2p_update(struct mt7915_phy *phy)
+ 	return 0;
  }
  
- static int
++static int
 +mt7915_tm_trigger_sounding(struct mt7915_phy *phy, u16 *val, bool en)
 +{
 +	struct mt7915_dev *dev = phy->dev;
@@ -1477,7 +1480,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
 +				 &req, sizeof(req), true);
 +}
 +
-+static int
+ static int
  mt7915_tm_set_txbf(struct mt7915_phy *phy)
  {
 +#define TXBF_IS_DUT_MASK	BIT(0)
@@ -1500,7 +1503,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  		return mt7915_tm_txbf_init(phy, val);
  	case MT76_TM_TXBF_ACT_UPDATE_CH:
  		mt7915_tm_update_channel(phy);
-@@ -989,6 +1114,36 @@ mt7915_tm_set_txbf(struct mt7915_phy *ph
+@@ -989,6 +1114,36 @@ mt7915_tm_set_txbf(struct mt7915_phy *phy)
  
  		return mt7915_tm_txbf_apply_tx(phy, wlan_idx, ebf, ibf, phase_cal);
  	}
@@ -1537,7 +1540,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	default:
  		break;
  	};
-@@ -1264,9 +1419,10 @@ mt7915_tm_set_ipi(struct mt7915_phy *phy
+@@ -1264,9 +1419,10 @@ mt7915_tm_set_ipi(struct mt7915_phy *phy)
  
  static int
  mt7915_tm_set_wmm_qid(struct mt7915_phy *phy, u8 qid, u8 aifs, u8 cw_min,
@@ -1550,7 +1553,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	struct mt7915_mcu_tx req = {
  		.valid = true,
  		.mode = tx_cmd,
-@@ -1274,6 +1430,9 @@ mt7915_tm_set_wmm_qid(struct mt7915_phy
+@@ -1274,6 +1430,9 @@ mt7915_tm_set_wmm_qid(struct mt7915_phy *phy, u8 qid, u8 aifs, u8 cw_min,
  	};
  	struct edca *e = &req.edca[0];
  
@@ -1560,7 +1563,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	e->queue = qid + mvif->mt76.wmm_idx * MT76_CONNAC_MAX_WMM_SETS;
  	e->set = WMM_PARAM_SET;
  
-@@ -1286,17 +1445,19 @@ mt7915_tm_set_wmm_qid(struct mt7915_phy
+@@ -1286,17 +1445,19 @@ mt7915_tm_set_wmm_qid(struct mt7915_phy *phy, u8 qid, u8 aifs, u8 cw_min,
  }
  
  static int
@@ -1581,7 +1584,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	u8 band = phy->mt76->band_idx;
  	u32 i2t_time, tr2t_time, txv_time;
  	u16 cw = 0;
-@@ -1310,6 +1471,7 @@ mt7915_tm_set_ipg_params(struct mt7915_p
+@@ -1310,6 +1471,7 @@ mt7915_tm_set_ipg_params(struct mt7915_phy *phy, u32 ipg, u8 mode)
  	ipg -= sig_ext;
  
  	if (ipg <= (TM_MAX_SIFS + slot_time)) {
@@ -1604,7 +1607,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  }
  
  static int
-@@ -1550,7 +1714,7 @@ mt7915_tm_init(struct mt7915_phy *phy, b
+@@ -1550,7 +1714,7 @@ mt7915_tm_init(struct mt7915_phy *phy, bool en)
  		mt7915_tm_set_tam_arb(phy, en, 0);
  		phy->mt76->test.aid = 0;
  		phy->mt76->test.tx_mpdu_len = 0;
@@ -1613,7 +1616,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  		mt7915_tm_set_entry(phy);
  	} else {
  		INIT_DELAYED_WORK(&phy->ipi_work, mt7915_tm_ipi_work);
-@@ -1736,7 +1900,7 @@ mt7915_tm_set_tx_frames(struct mt7915_ph
+@@ -1736,7 +1900,7 @@ mt7915_tm_set_tx_frames(struct mt7915_phy *phy, bool en)
  		u32 tx_time = td->tx_time, ipg = td->tx_ipg;
  		u8 duty_cycle = td->tx_duty_cycle;
  
@@ -1622,7 +1625,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  			mt7915_tm_update_channel(phy);
  
  		if (td->tx_spe_idx)
-@@ -1750,7 +1914,7 @@ mt7915_tm_set_tx_frames(struct mt7915_ph
+@@ -1750,7 +1914,7 @@ mt7915_tm_set_tx_frames(struct mt7915_phy *phy, bool en)
  			if (duty_cycle < 100)
  				tx_time = duty_cycle * ipg / (100 - duty_cycle);
  		}
@@ -1631,7 +1634,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  		mt7915_tm_set_tx_len(phy, tx_time);
  
  		if (ipg)
-@@ -1769,6 +1933,9 @@ mt7915_tm_set_tx_frames(struct mt7915_ph
+@@ -1769,6 +1933,9 @@ mt7915_tm_set_tx_frames(struct mt7915_phy *phy, bool en)
  		mt7915_tm_tx_frames_mu(phy, en);
  
  	mt7915_tm_set_trx(phy, TM_MAC_TX, en);
@@ -1641,7 +1644,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  }
  
  static int
-@@ -1860,7 +2027,7 @@ mt7915_tm_set_rx_frames(struct mt7915_ph
+@@ -1860,7 +2027,7 @@ mt7915_tm_set_rx_frames(struct mt7915_phy *phy, bool en)
  	mt7915_tm_set_trx(phy, TM_MAC_RX_RXV, false);
  
  	if (en) {
@@ -1650,7 +1653,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  			mt7915_tm_update_channel(phy);
  		if (td->aid)
  			mt7915_tm_set_rx_user_idx(phy, td->aid);
-@@ -1877,6 +2044,9 @@ mt7915_tm_set_rx_frames(struct mt7915_ph
+@@ -1877,6 +2044,9 @@ mt7915_tm_set_rx_frames(struct mt7915_phy *phy, bool en)
  		mt7915_tm_set_muru_aid(phy, en ? td->aid : 0xf800);
  
  	mt7915_tm_set_trx(phy, TM_MAC_RX_RXV, en);
@@ -1660,7 +1663,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  }
  
  static int
-@@ -1936,34 +2106,7 @@ mt7915_tm_set_tx_cont(struct mt7915_phy
+@@ -1936,34 +2106,7 @@ mt7915_tm_set_tx_cont(struct mt7915_phy *phy, bool en)
  		rate_idx = sband->bitrates[idx].hw_value & 0xff;
  	}
  
@@ -1840,7 +1843,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  #endif
 --- a/testmode.c
 +++ b/testmode.c
-@@ -196,6 +196,7 @@ mt76_testmode_alloc_skb(struct mt76_phy
+@@ -196,6 +196,7 @@ mt76_testmode_alloc_skb(struct mt76_phy *phy, u32 len,
  
  	hdr = __skb_put_zero(head, sizeof(*hdr));
  	hdr->frame_control = cpu_to_le16(fc);
@@ -1876,7 +1879,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	NUM_MT76_TM_TXBF_ACT,
 --- a/tools/fields.c
 +++ b/tools/fields.c
-@@ -33,7 +33,10 @@ static const char * const testmode_tx_mo
+@@ -33,7 +33,10 @@ static const char * const testmode_tx_mode[] = {
  };
  
  static const char * const testmode_txbf_act[] = {
@@ -1887,7 +1890,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	[MT76_TM_TXBF_ACT_UPDATE_CH] = "update_ch",
  	[MT76_TM_TXBF_ACT_PHASE_COMP] = "phase_comp",
  	[MT76_TM_TXBF_ACT_TX_PREP] = "tx_prep",
-@@ -44,6 +47,12 @@ static const char * const testmode_txbf_
+@@ -44,6 +47,12 @@ static const char * const testmode_txbf_act[] = {
  	[MT76_TM_TXBF_ACT_PROF_UPDATE_ALL] = "prof_update",
  	[MT76_TM_TXBF_ACT_PROF_UPDATE_ALL_CMD] = "prof_update_all",
  	[MT76_TM_TXBF_ACT_E2P_UPDATE] = "e2p_update",
