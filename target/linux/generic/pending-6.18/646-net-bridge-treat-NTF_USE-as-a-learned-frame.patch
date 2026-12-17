@@ -1,3 +1,4 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrea Pesaresi <andreapesaresi82@gmail.com>
 Date: Tue, 15 Dec 2026 15:09:46 +0100
 Subject: [PATCH] net: bridge: treat NTF_USE as a learned frame
@@ -18,16 +19,26 @@ frames of the PC to it: 200 pings were lost and added 204 to RxFiltering
 of lan1. It lasted almost 4 minutes, until the switch aged the entry out.
 
 Update the entry as a frame from that address does, without the user mark.
-For the same reason, without VLAN filtering do not create an entry for
-every VLAN of the port when the request has no VLAN: the bridge does not
-use them and does not move them when the client roams, and the drivers
-would now be notified of them.
+An entry that the refresh creates is then a learned one and counts for
+fdb_max_learned: at the limit, the refresh of an address that is not in
+the table creates nothing, as a frame does not either.
+
+A frame also refreshes one entry only: VID 0 without VLAN filtering, its
+VLAN with it. A request without a VLAN refreshed VID 0 and every VLAN of
+the port in both cases. The bridge does not use the entry of VID 0 with
+VLAN filtering, nor those of the VLANs without it. It does not move them
+when the client roams, and the drivers would now be notified of them. Do
+not create them.
 
 Tested with user mode Linux and a notifier that prints the FDB events: an
 address learned on a port, refreshed with "bridge fdb replace ... master
 use dynamic" and moved to a second port gives no event without this
 change, and the deletion and the addition with it, also with VLAN
 filtering enabled.
+
+On the GL-MT6000 with this change, without VLAN filtering, a client that
+came back the same way was unreachable from the PC for 2.8 s, and lan1
+did not keep its address.
 
 Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
 ---
@@ -48,15 +59,23 @@ Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
  		rcu_read_unlock();
  		local_bh_enable();
  	} else if (ndm->ndm_flags & NTF_EXT_LEARNED) {
-@@ -1389,6 +1393,11 @@ int br_fdb_add(struct ndmsg *ndm, struct
- 		if (err || !vg || !vg->num_vlans)
+@@ -1384,9 +1388,16 @@ int br_fdb_add(struct ndmsg *ndm, struct
+ 		err = __br_fdb_add(ndm, br, p, addr, nlh_flags, vid, nfea_tb,
+ 				   notified, extack);
+ 	} else {
+-		err = __br_fdb_add(ndm, br, p, addr, nlh_flags, 0, nfea_tb,
+-				   notified, extack);
+-		if (err || !vg || !vg->num_vlans)
++		bool vlan_enabled = br_opt_get(br, BROPT_VLAN_ENABLED);
++		bool use = ndm->ndm_flags & NTF_USE;
++
++		/* A frame refreshes the entry of VID 0 without VLAN filtering
++		 * and the one of its VLAN with it, never both.
++		 */
++		if (!use || !vlan_enabled)
++			err = __br_fdb_add(ndm, br, p, addr, nlh_flags, 0,
++					   nfea_tb, notified, extack);
++		if (err || !vg || !vg->num_vlans || (use && !vlan_enabled))
  			goto out;
  
-+		/* Without VLAN filtering a frame refreshes only this entry. */
-+		if ((ndm->ndm_flags & NTF_USE) &&
-+		    !br_opt_get(br, BROPT_VLAN_ENABLED))
-+			goto out;
-+
  		/* We have vlans configured on this port and user didn't
- 		 * specify a VLAN.  To be nice, add/update entry for every
- 		 * vlan on this port.
