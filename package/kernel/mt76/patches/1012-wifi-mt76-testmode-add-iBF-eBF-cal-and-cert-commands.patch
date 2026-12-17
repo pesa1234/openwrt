@@ -83,7 +83,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  #endif
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -233,47 +233,37 @@ static int mt7915_wcid_alloc(struct mt7915_dev *dev, int size)
+@@ -233,47 +233,38 @@ static int mt7915_wcid_alloc(struct mt7915_dev *dev, int size)
  	return idx;
  }
  
@@ -128,7 +128,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  	mvif->mt76.omac_idx = idx;
  	mvif->phy = phy;
  	mvif->mt76.band_idx = phy->mt76->band_idx;
--	mvif->mt76.wcid = &mvif->sta.wcid;
+ 	mvif->mt76.wcid = &mvif->sta.wcid;
  
 -	mvif->mt76.wmm_idx = (vif->type != NL80211_IFTYPE_AP && vif->type != NL80211_IFTYPE_MONITOR);
 +	mvif->mt76.wmm_idx = (vif->type != NL80211_IFTYPE_AP &&
@@ -143,7 +143,7 @@ Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
  
  	dev->mt76.vif_mask |= BIT_ULL(mvif->mt76.idx);
  	phy->omac_mask |= BIT_ULL(mvif->mt76.omac_idx);
-@@ -326,22 +316,40 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
+@@ -326,22 +317,40 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
  	mt7915_mcu_add_bss_info(phy, vif, true);
  	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, true);
  

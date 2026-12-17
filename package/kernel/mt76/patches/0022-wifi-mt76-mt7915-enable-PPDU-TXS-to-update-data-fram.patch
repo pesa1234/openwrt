@@ -50,7 +50,15 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  		stats->tx_bytes +=
  			le32_get_bits(txs_data[5], MT_TXS5_MPDU_TX_BYTE) -
  			le32_get_bits(txs_data[7], MT_TXS7_MPDU_RETRY_BYTE);
-@@ -766,6 +765,9 @@ bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
+@@ -762,10 +761,16 @@ bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			tid = FIELD_GET(MT_TXS0_TID, txs);
+ 
+ 			ieee80211_refresh_tx_agg_session_timer(sta, tid);
+-			mt76_connac2_tx_ba_start(sta, tid);
++			/* without WED the TX free path starts the session */
++			if (mt76_is_mmio(dev) &&
++			    mtk_wed_device_active(&dev->mmio.wed))
++				mt76_connac2_tx_ba_start(sta, tid);
  		}
  	}
  
@@ -60,7 +68,7 @@ Signed-off-by: Benjamin Lin <benjamin-jw.lin@mediatek.com>
  	txrate = FIELD_GET(MT_TXS0_TX_RATE, txs);
  
  	rate.mcs = FIELD_GET(MT_TX_RATE_IDX, txrate);
-@@ -875,7 +877,7 @@ bool mt76_connac2_mac_add_txs_skb(struct mt76_dev *dev, struct mt76_wcid *wcid,
+@@ -875,7 +880,7 @@ bool mt76_connac2_mac_add_txs_skb(struct mt76_dev *dev, struct mt76_wcid *wcid,
  			!!(info->flags & IEEE80211_TX_STAT_ACK);
  		info->status.rates[0].idx = -1;
  
