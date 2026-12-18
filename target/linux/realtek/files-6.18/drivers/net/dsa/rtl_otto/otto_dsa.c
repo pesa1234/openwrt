@@ -25,6 +25,7 @@
 #include "otto_l2.h"
 #include "otto_l3.h"
 #include "otto_lag.h"
+#include "otto_led.h"
 #include "otto_mac.h"
 #include "otto_mirror.h"
 #include "otto_dsa.h"
@@ -72,13 +73,15 @@ static enum dsa_tag_protocol otto_dsa_get_tag_protocol(struct dsa_switch *ds,
 static void otto_dsa_83xx_mc_pmasks_setup(struct otto_dsa_priv *priv)
 {
 	/* RTL8380 and RTL8390 use an index into the portmask table to set the
-	 * unknown multicast, broadcast and unknown unicast portmasks. ALL_PORTS
-	 * includes the CPU port. FRONT_PORTS does not, so that unknown unicast
-	 * is not sent to the CPU.
+	 * unknown multicast, broadcast and unknown unicast portmasks, which the
+	 * flood flags of the bridge ports change. ALL_PORTS for broadcast and
+	 * UNKN_MC include the CPU port. FRONT_PORTS does not, so that unknown
+	 * unicast is not sent to the CPU.
 	 * On RTL93XX, the portmasks are directly set in the profile and in
 	 * L2_UNKN_UC_FLD_PMSK, see e.g. rtl9300_vlan_profile_setup
 	 */
 	priv->r->l2_write_mcast_pmask(MC_PMASK_ALL_PORTS_IDX, ~0);
+	priv->r->l2_write_mcast_pmask(MC_PMASK_UNKN_MC_IDX, ~0);
 	priv->r->l2_write_mcast_pmask(MC_PMASK_FRONT_PORTS_IDX,
 				      GENMASK_ULL(priv->r->cpu_port - 1, 0));
 }
@@ -177,11 +180,11 @@ static int otto_dsa_83xx_setup(struct dsa_switch *ds)
 	 */
 	regmap_write(priv->map, priv->r->self_mac_trap_ctrl, 0x2);
 
-	err = priv->r->pie_init(priv);
+	err = priv->pie->init(priv);
 	if (err)
 		return err;
 
-	if (priv->r->pie_cls_flower) {
+	if (priv->pie->cls_flower) {
 		err = otto_tc_init(priv);
 		if (err)
 			return err;
@@ -233,7 +236,7 @@ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
 	otto_dsa_port_set_salrn(priv, priv->r->cpu_port, false);
 	ds->assisted_learning_on_cpu_port = true;
 
-	err = priv->r->pie_init(priv);
+	err = priv->pie->init(priv);
 	if (err)
 		return err;
 
@@ -241,7 +244,7 @@ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
 	if (err)
 		return err;
 
-	priv->r->led_init(priv);
+	otto_led_init(priv);
 
 	otto_qos_setup(ds);
 
@@ -524,7 +527,7 @@ static int otto_dsa_port_bridge_flags(struct dsa_switch *ds, int port,
 		otto_dsa_port_set_salrn(priv, port, !!(cached_flags & BR_LEARNING));
 	}
 
-	if (priv->r->l2_enable_flood)
+	if ((flags.mask & BR_FLOOD) && priv->r->l2_enable_flood)
 		priv->r->l2_enable_flood(priv, port, !!(cached_flags & BR_FLOOD));
 
 	/* Trap frames with an unknown source address on a locked port to the
@@ -535,10 +538,10 @@ static int otto_dsa_port_bridge_flags(struct dsa_switch *ds, int port,
 
 	priv->r->l2_enable_learning(priv, port, !!(cached_flags & BR_LEARNING));
 
-	if (priv->r->l2_enable_mcast_flood)
+	if ((flags.mask & BR_MCAST_FLOOD) && priv->r->l2_enable_mcast_flood)
 		priv->r->l2_enable_mcast_flood(priv, port, !!(cached_flags & BR_MCAST_FLOOD));
 
-	if (priv->r->l2_enable_bcast_flood)
+	if ((flags.mask & BR_BCAST_FLOOD) && priv->r->l2_enable_bcast_flood)
 		priv->r->l2_enable_bcast_flood(priv, port, !!(cached_flags & BR_BCAST_FLOOD));
 
 	if (flags.mask & BR_ISOLATED) {
@@ -858,7 +861,7 @@ static int otto_dsa_ports_probe(struct otto_dsa_priv *priv)
 	struct device_node *ports __free(device_node) =
 		of_get_child_by_name(priv->dev->of_node, "ethernet-ports");
 	struct device_node *led_node __free(device_node) =
-		of_find_compatible_node(NULL, NULL, "realtek,rtl9300-leds");
+		otto_led_find_node(priv);
 	struct device_node *phy_node;
 	u32 pn;
 
@@ -869,8 +872,7 @@ static int otto_dsa_ports_probe(struct otto_dsa_priv *priv)
 
 	for_each_available_child_of_node_scoped(ports, dn) {
 		const char *managed;
-		u32 led_set;
-		char led_set_str[16] = {0};
+		int err;
 
 		if (of_property_read_u32(dn, "reg", &pn))
 			continue;
@@ -890,18 +892,9 @@ static int otto_dsa_ports_probe(struct otto_dsa_priv *priv)
 			continue;
 		}
 
-		priv->ports[pn].leds_on_this_port = 0;
-		if (led_node) {
-			if (of_property_read_u32(dn, "led-set", &led_set))
-				led_set = 0;
-			priv->ports[pn].led_set = led_set;
-			sprintf(led_set_str, "led_set%d", led_set);
-			priv->ports[pn].leds_on_this_port = of_property_count_u32_elems(led_node, led_set_str);
-			if (priv->ports[pn].leds_on_this_port > 4) {
-				dev_err(priv->dev, "led_set %d for port %d configuration is invalid\n", led_set, pn);
-				return -ENODEV;
-			}
-		}
+		err = otto_led_port_probe(priv, led_node, dn, pn);
+		if (err)
+			return err;
 
 		/* In-band status as phylink reads it */
 		if (!of_property_read_string(dn, "managed", &managed) &&
@@ -938,15 +931,18 @@ static int otto_dsa_sw_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, err, "no switch table access\n");
 
 	r = device_get_match_data(&pdev->dev);
-	priv = devm_kzalloc(dev, struct_size(priv, msts, r->n_mst - 1), GFP_KERNEL);
+	priv = devm_kzalloc(dev, struct_size(priv, msts, r->stp->n_mst - 1), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
 
 	priv->r = r;
+	priv->led = r->led;
 	priv->mirror = r->mirror;
 	priv->pie = r->pie;
+	priv->qos = r->qos;
 	priv->stats = r->stats;
 	priv->storm = r->storm;
+	priv->stp = r->stp;
 	priv->map = syscon_node_to_regmap(dev->of_node);
 	if (IS_ERR(priv->map))
 		return dev_err_probe(dev, PTR_ERR(priv->map),
@@ -997,7 +993,7 @@ static int otto_dsa_sw_probe(struct platform_device *pdev)
 		return err;
 
 	priv->family_id = soc_info.family;
-	priv->r->stp_init(priv);
+	priv->stp->init(priv);
 	priv->irq_mask = GENMASK_ULL(priv->r->cpu_port - 1, 0);
 
 	err = otto_dsa_mdio_loaded();
@@ -1054,8 +1050,8 @@ static int otto_dsa_sw_probe(struct platform_device *pdev)
 
 	otto_l2_get_ageing_time(priv);
 
-	if (priv->r->qos_init)
-		priv->r->qos_init(priv);
+	if (priv->qos->init)
+		priv->qos->init(priv);
 
 	/* Clear all destination ports for mirror groups */
 	for (int i = 0; i < 4; i++)
