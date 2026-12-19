@@ -1,0 +1,92 @@
+From: Andrea Pesaresi <andreapesaresi82@gmail.com>
+Date: Sat, 19 Dec 2026 23:40:00 +0100
+Subject: [PATCH] wifi: cfg80211: end the background CAC on time
+
+A delayed work ends the background CAC, and the timer wheel fires a long
+timer late by up to one eighth of its time. With HZ=100 the 6 minutes of an
+Off-Channel CAC in ETSI become up to 6 min 41 s, and the hour that it takes
+in the weather radar band up to 1 h 5 min 28 s: an MT7981 AP waiting for
+116-128 went to 160 MHz 245 s after the hour.
+
+Keep the end of the CAC and queue the work one eighth short of it. A timer
+that much shorter cannot pass the end, and it leaves a rest that the wheel
+times 8 times as finely, so that 5 to 7 runs of the work end the CAC within
+a jiffy of its time.
+
+Until now the work ran only at the end of the CAC. Where a stop of the
+background chain kept it waiting for the wiphy mutex, it then still marked
+the channels available. Return in that case, also so that the work does not
+queue itself again.
+
+The CAC on the operating channel is not affected: mac80211 times it with a
+wiphy_hrtimer_work.
+
+Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
+---
+--- a/net/wireless/core.h
++++ b/net/wireless/core.h
+@@ -94,6 +94,7 @@ struct cfg80211_registered_device {
+ 	struct wireless_dev *background_radar_wdev;
+ 	struct cfg80211_chan_def background_radar_chandef;
+ 	struct delayed_work background_cac_done_wk;
++	unsigned long background_cac_end;
+ 	struct work_struct background_cac_abort_wk;
+ 
+ 	/* netlink port which started critical protocol (0 means not started) */
+--- a/net/wireless/mlme.c
++++ b/net/wireless/mlme.c
+@@ -1300,6 +1300,24 @@ __cfg80211_background_cac_event(struct c
+ 	nl80211_radar_notify(rdev, chandef, event, netdev, GFP_KERNEL);
+ }
+ 
++/*
++ * The timer wheel is late on a long timer by up to one eighth of its time:
++ * more than 5 minutes on the hour that an Off-Channel CAC takes in the ETSI
++ * weather radar band. Stop one eighth short of the end, where the wheel is
++ * 8 times as fine, and again, until the rest is exact.
++ */
++static void
++cfg80211_background_cac_queue(struct cfg80211_registered_device *rdev)
++{
++	unsigned long left = 0;
++
++	if (time_before(jiffies, rdev->background_cac_end))
++		left = rdev->background_cac_end - jiffies;
++
++	queue_delayed_work(cfg80211_wq, &rdev->background_cac_done_wk,
++			   left - left / 8);
++}
++
+ void cfg80211_background_cac_done_wk(struct work_struct *work)
+ {
+ 	struct delayed_work *delayed_work = to_delayed_work(work);
+@@ -1310,6 +1328,15 @@ void cfg80211_background_cac_done_wk(str
+ 
+ 	guard(wiphy)(&rdev->wiphy);
+ 
++	/* stopped while this work waited for the wiphy */
++	if (!rdev->background_radar_wdev)
++		return;
++
++	if (time_before(jiffies, rdev->background_cac_end)) {
++		cfg80211_background_cac_queue(rdev);
++		return;
++	}
++
+ 	rdev_set_radar_background(rdev, NULL);
+ 
+ 	__cfg80211_background_cac_event(rdev, rdev->background_radar_wdev,
+@@ -1386,10 +1413,11 @@ cfg80211_start_background_radar_detectio
+ 	rdev->background_radar_chandef = *chandef;
+ 	rdev->background_radar_wdev = wdev; /* Get offchain ownership */
+ 
++	rdev->background_cac_end = jiffies + msecs_to_jiffies(cac_time_ms);
++
+ 	__cfg80211_background_cac_event(rdev, wdev, chandef,
+ 					NL80211_RADAR_CAC_STARTED);
+-	queue_delayed_work(cfg80211_wq, &rdev->background_cac_done_wk,
+-			   msecs_to_jiffies(cac_time_ms));
++	cfg80211_background_cac_queue(rdev);
+ 
+ 	return 0;
+ }
