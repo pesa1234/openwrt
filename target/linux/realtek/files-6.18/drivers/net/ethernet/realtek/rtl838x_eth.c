@@ -189,12 +189,14 @@ static bool rteth_838x_decode_tag(struct rteth_frag *frag, struct rteth_dsa_tag 
 
 	pr_debug("Reason: %d\n", t->reason);
 	/* A tc trap rule sets ACL_HIT. A frame trapped for its unknown source
-	 * address, as on a locked port, sets NEW_SA and has no reason.
+	 * address, as on a locked port, sets NEW_SA and has no reason. One
+	 * trapped because its source address moved from another port sets
+	 * L2_PMV.
 	 */
 	if (t->reason == 2 || /* NIC_RX_REASON_RMA */
 	    t->reason == 6 || /* NIC_RX_REASON_SPECIAL_TRAP */
 	    frag->cpu_tag[2] & BIT(11) ||
-	    (!t->reason && frag->cpu_tag[4] & BIT(7)))
+	    (!t->reason && frag->cpu_tag[4] & (BIT(7) | BIT(6))))
 		t->l2_offloaded = 0;
 	else
 		t->l2_offloaded = 1;
@@ -214,13 +216,14 @@ static bool rteth_839x_decode_tag(struct rteth_frag *frag, struct rteth_dsa_tag 
 	/* A tc trap rule leaves REASON 0 and sets ACL_HIT with its PIE row in
 	 * ACL_IDX. L3 rules set ACL_HIT too, from rows of their own. A frame
 	 * trapped for its unknown source address, as on a locked port, sets
-	 * NEW_SA and has no reason.
+	 * NEW_SA and has no reason. One trapped because its source address
+	 * moved from another port sets L2_PMV.
 	 */
 	if ((t->reason >= 7 && t->reason <= 13) || /* NIC_RX_REASON_RMA */
 	    (t->reason >= 23 && t->reason <= 25) || /* NIC_RX_REASON_SPECIAL_TRAP */
 	    ((frag->cpu_tag[3] & BIT(15)) &&
 	     (frag->cpu_tag[2] & 0xfff) < RTL839X_PIE_L3_FIRST) ||
-	    (!t->reason && frag->cpu_tag[5] & BIT(7)))
+	    (!t->reason && frag->cpu_tag[5] & (BIT(7) | BIT(6))))
 		t->l2_offloaded = 0;
 	else
 		t->l2_offloaded = 1;
@@ -236,10 +239,11 @@ static bool rteth_93xx_decode_tag(struct rteth_frag *frag, struct rteth_dsa_tag 
 	t->sflow = (frag->cpu_tag[4] >> 10) & 0x3;
 	t->crc_error = frag->cpu_tag[1] & BIT(6);
 	/* A frame trapped for its unknown source address, as on a locked port,
-	 * sets NEW_SA and has no reason.
+	 * sets NEW_SA and has no reason. One trapped because its source address
+	 * moved from another port sets L2_DYN_PMV.
 	 */
 	t->l2_offloaded = !((t->reason >= 19 && t->reason <= 28) || t->reason == 55 ||
-			    (!t->reason && frag->cpu_tag[6] & BIT(7)));
+			    (!t->reason && frag->cpu_tag[6] & (BIT(7) | BIT(4))));
 
 	if (t->reason != 63)
 		pr_debug("%s: Reason %d, port %d, queue %d\n", __func__, t->reason, t->port, t->queue);
@@ -570,13 +574,17 @@ static void rteth_reclaim_tx_ring(struct rteth_ctrl *ctrl, int r)
 	}
 }
 
-static void rteth_reclaim_tx_rings(struct rteth_ctrl *ctrl)
+/* Returns whether frames are still outstanding on a running queue */
+static bool rteth_reclaim_tx_rings(struct rteth_ctrl *ctrl, bool skip_idle)
 {
+	bool outstanding = false;
+
 	for (int r = 0; r < RTETH_TX_RINGS; r++) {
 		struct netdev_queue *txq;
 
 		/* Cached-memory fast path, made stable by the lock below */
-		if (READ_ONCE(ctrl->tx_info[r].send_count) ==
+		if (skip_idle &&
+		    READ_ONCE(ctrl->tx_info[r].send_count) ==
 		    READ_ONCE(ctrl->tx_info[r].clean_count))
 			continue;
 
@@ -584,11 +592,30 @@ static void rteth_reclaim_tx_rings(struct rteth_ctrl *ctrl)
 
 		__netif_tx_lock(txq, smp_processor_id());
 
-		if (!netif_xmit_frozen_or_stopped(txq))
+		if (!netif_xmit_frozen_or_stopped(txq)) {
 			rteth_reclaim_tx_ring(ctrl, r);
+			if (ctrl->tx_info[r].send_count != ctrl->tx_info[r].clean_count)
+				outstanding = true;
+		}
 
 		__netif_tx_unlock(txq);
 	}
+
+	return outstanding;
+}
+
+/* Without anything received, the RX poll does not run and sent frames would
+ * stay in the ring, held against the send buffer of their socket
+ */
+static void rteth_tx_timer(struct timer_list *t)
+{
+	struct rteth_ctrl *ctrl = timer_container_of(ctrl, t, tx_timer);
+
+	/* Read the counts under the lock: xmit counts a frame and then checks
+	 * timer_pending() under it, so one of the two sees the other
+	 */
+	if (rteth_reclaim_tx_rings(ctrl, false))
+		mod_timer(&ctrl->tx_timer, jiffies + RTETH_TX_TIMER_DELAY);
 }
 
 static void rteth_free_rx_buffers(struct rteth_ctrl *ctrl)
@@ -737,6 +764,24 @@ static int rteth_setup_ring_buffer(struct rteth_ctrl *ctrl)
 	return 0;
 }
 
+static void rteth_93xx_map_cpu_queues(struct rteth_ctrl *ctrl, int q8_reg, int q12_reg)
+{
+	u64 q12 = 0;
+	u32 q8 = 0;
+
+	/* Queue n of the CPU tag is queue n of the port: 3 bits per entry for
+	 * ports with 8 queues, 4 bits per entry for ports with 12
+	 */
+	for (int q = 0; q < 12; q++) {
+		if (q < 8)
+			q8 |= q << (q * 3);
+		q12 |= (u64)q << (q * 4);
+	}
+	regmap_write(ctrl->map, q8_reg, q8);
+	regmap_write(ctrl->map, q12_reg, lower_32_bits(q12));
+	regmap_write(ctrl->map, q12_reg + 4, upper_32_bits(q12));
+}
+
 static void rteth_838x_hw_init(struct rteth_ctrl *ctrl)
 {
 	/* Trap IGMP/MLD traffic to CPU-Port */
@@ -755,9 +800,6 @@ static void rteth_839x_hw_init(struct rteth_ctrl *ctrl)
 
 static void rteth_930x_hw_init(struct rteth_ctrl *ctrl)
 {
-	u64 q12 = 0;
-	u32 q8 = 0;
-
 	/* Trap IGMP and MLD to the CPU (IGMP_ACT = MLD_ACT = 1) in every VLAN
 	 * whose group mask selects them
 	 */
@@ -765,17 +807,8 @@ static void rteth_930x_hw_init(struct rteth_ctrl *ctrl)
 	/* Flush learned FDB entries on link down of a port */
 	regmap_set_bits(ctrl->map, RTETH_930X_L2_CTRL, BIT(7));
 
-	/* Queue n of the CPU tag is queue n of the port: 3 bits per entry for
-	 * ports with 8 queues, 4 bits per entry for ports with 12
-	 */
-	for (int q = 0; q < 12; q++) {
-		if (q < 8)
-			q8 |= q << (q * 3);
-		q12 |= (u64)q << (q * 4);
-	}
-	regmap_write(ctrl->map, RTETH_930X_QM_CPUQID2QID_CTRL, q8);
-	regmap_write(ctrl->map, RTETH_930X_QM_CPUQID2XGQID_CTRL, lower_32_bits(q12));
-	regmap_write(ctrl->map, RTETH_930X_QM_CPUQID2XGQID_CTRL + 4, upper_32_bits(q12));
+	rteth_93xx_map_cpu_queues(ctrl, RTETH_930X_QM_CPUQID2QID_CTRL,
+				  RTETH_930X_QM_CPUQID2XGQID_CTRL);
 }
 
 static void rteth_931x_hw_init(struct rteth_ctrl *ctrl)
@@ -786,6 +819,9 @@ static void rteth_931x_hw_init(struct rteth_ctrl *ctrl)
 	regmap_write(ctrl->map, RTETH_931X_VLAN_APP_PKT_CTRL, 0x9);
 	/* Set PCIE_PWR_DOWN */
 	regmap_set_bits(ctrl->map, RTETH_931X_PS_SOC_CTRL, BIT(1));
+
+	rteth_93xx_map_cpu_queues(ctrl, RTETH_931X_QM_CPUQID2QID_CTRL,
+				  RTETH_931X_QM_CPUQID2XGQID_CTRL);
 }
 
 static void rteth_enable_napi(struct rteth_ctrl *ctrl)
@@ -880,6 +916,7 @@ static int rteth_stop(struct net_device *dev)
 	phylink_stop(ctrl->phylink);
 	rteth_hw_stop(ctrl);
 	rteth_disable_napi(ctrl);
+	timer_delete_sync(&ctrl->tx_timer);
 	rteth_free_tx_buffers(ctrl);
 	rteth_free_rx_buffers(ctrl);
 
@@ -1126,7 +1163,9 @@ static int rteth_start_xmit(struct sk_buff *skb, struct net_device *dev)
 	/* Hand frag over to switch */
 	dma_wmb();
 	ctrl->tx_data[ring].ring[slot] = packet_dma | RTETH_RING_OWN_HW;
-	ctrl->tx_info[ring].send_count++;
+	if (ctrl->tx_info[ring].send_count++ == ctrl->tx_info[ring].clean_count &&
+	    !timer_pending(&ctrl->tx_timer))
+		mod_timer(&ctrl->tx_timer, jiffies + RTETH_TX_TIMER_DELAY);
 	wmb();
 
 	spin_lock(&ctrl->tx_lock);
@@ -1325,7 +1364,7 @@ static int rteth_poll_rx(struct napi_struct *napi, int budget)
 	struct rteth_ctrl *ctrl = rx_q->ctrl;
 	int work_done, ring = rx_q->id;
 
-	rteth_reclaim_tx_rings(ctrl);
+	rteth_reclaim_tx_rings(ctrl, true);
 
 	work_done = rteth_hw_receive(rx_q, budget);
 	if (work_done < budget && napi_complete_done(napi, work_done))
@@ -1660,6 +1699,7 @@ static const struct rteth_cfg rteth_931x_cfg = {
 	.l2_ntfy_if_intr_msk	= RTETH_931X_L2_NTFY_IF_INTR_MSK,
 	.mac_force_mode_ctrl	= RTETH_931X_MAC_FORCE_MODE_CTRL,
 	.rst_glb_ctrl		= RTETH_931X_RST_GLB_CTRL,
+	.tx_queue_from_priority	= true,
 	.mac_reg		= { RTETH_931X_MAC_L2_ADDR_CTRL },
 	.confirm_disable_irqs	= rteth_93xx_confirm_disable_irqs,
 	.enable_rx_irq		= rteth_93xx_enable_rx_irq,
@@ -1775,6 +1815,7 @@ static int rteth_probe(struct platform_device *pdev)
 	spin_lock_init(&ctrl->rx_lock);
 	spin_lock_init(&ctrl->tx_lock);
 	INIT_WORK(&ctrl->reset_work, rteth_reset_work);
+	timer_setup(&ctrl->tx_timer, rteth_tx_timer, 0);
 
 	dev->ethtool_ops = &rteth_ethtool_ops;
 	dev->min_mtu = ETH_ZLEN;

@@ -100,6 +100,8 @@
 #define RTETH_931X_MAC_L2_ADDR_CTRL		(0x135c)
 #define RTETH_931X_MAC_L2_CPU_MAX_LEN_CTRL	(0x1368)
 #define RTETH_931X_MAC_L2_PORT_CTRL		(0x6000 + RTETH_931X_CPU_PORT * 128)
+#define RTETH_931X_QM_CPUQID2QID_CTRL		(0xa9d4)
+#define RTETH_931X_QM_CPUQID2XGQID_CTRL		(0xa9e4)
 #define RTETH_931X_QM_RSN2CPUQID_CTRL_0		(0xa9f4)
 #define RTETH_931X_QM_RSN2CPUQID_CTRL_CNT	14
 #define RTETH_931X_RMA_CTRL_0			(0x8800)
@@ -200,6 +202,7 @@
 #define RTETH_RX_RINGS				2
 #define RTETH_TX_RING_SIZE			16
 #define RTETH_TX_RINGS				2
+#define RTETH_TX_TIMER_DELAY			msecs_to_jiffies(10)
 #define RTETH_TX_TRIGGER(ctrl, ring)		((0x16 >> ring) & ctrl->cfg->tx_trigger_mask)
 
 #define RTETH_RX_TRUNCATE_EN_93XX		BIT(6)
@@ -307,6 +310,7 @@ struct rteth_ctrl {
 	spinlock_t		tx_lock;
 	struct rteth_tx_info	tx_info[RTETH_TX_RINGS];
 	struct rteth_tx_data	*tx_data;
+	struct timer_list	tx_timer;
 	struct work_struct	reset_work;
 };
 
