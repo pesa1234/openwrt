@@ -23,18 +23,21 @@ An entry that the refresh creates is then a learned one and counts for
 fdb_max_learned: at the limit, the refresh of an address that is not in
 the table creates nothing, as a frame does not either.
 
-A frame also refreshes one entry only: VID 0 without VLAN filtering, its
-VLAN with it. A request without a VLAN refreshed VID 0 and every VLAN of
-the port in both cases. The bridge does not use the entry of VID 0 with
-VLAN filtering, nor those of the VLANs without it. It does not move them
-when the client roams, and the drivers would now be notified of them. Do
-not create them.
+A frame also refreshes one entry only, while a request without a VLAN
+refreshed the one of VID 0 and those of every VLAN of the port. When the
+client roams, its frames move only their own entry. The others stay on
+the old port, and the drivers would now be notified of them.
+
+Without a VLAN in the request, refresh only the entry that an untagged
+frame does: VID 0, or the PVID of the port with VLAN filtering. On a port
+without a PVID the bridge drops such a frame. The request now fails there
+and has to name the VLAN.
 
 Tested with user mode Linux and a notifier that prints the FDB events: an
 address learned on a port, refreshed with "bridge fdb replace ... master
 use dynamic" and moved to a second port gives no event without this
-change, and the deletion and the addition with it, also with VLAN
-filtering enabled.
+change, and the deletion and the addition with it. With VLAN filtering
+and two VLANs on both ports, no entry is left on the first port.
 
 On the GL-MT6000 with this change, without VLAN filtering, a client that
 came back the same way was unreachable from the PC for 2.8 s, and lan1
@@ -59,23 +62,25 @@ Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
  		rcu_read_unlock();
  		local_bh_enable();
  	} else if (ndm->ndm_flags & NTF_EXT_LEARNED) {
-@@ -1384,9 +1388,16 @@ int br_fdb_add(struct ndmsg *ndm, struct
+@@ -1383,6 +1387,21 @@ int br_fdb_add(struct ndmsg *ndm, struct
+ 		/* VID was specified, so use it. */
  		err = __br_fdb_add(ndm, br, p, addr, nlh_flags, vid, nfea_tb,
  				   notified, extack);
- 	} else {
--		err = __br_fdb_add(ndm, br, p, addr, nlh_flags, 0, nfea_tb,
--				   notified, extack);
--		if (err || !vg || !vg->num_vlans)
-+		bool vlan_enabled = br_opt_get(br, BROPT_VLAN_ENABLED);
-+		bool use = ndm->ndm_flags & NTF_USE;
-+
-+		/* A frame refreshes the entry of VID 0 without VLAN filtering
-+		 * and the one of its VLAN with it, never both.
++	} else if (ndm->ndm_flags & NTF_USE) {
++		/* Same as a frame without a VLAN tag: it refreshes one entry,
++		 * the one of VID 0 or, with VLAN filtering, of the PVID.
 +		 */
-+		if (!use || !vlan_enabled)
-+			err = __br_fdb_add(ndm, br, p, addr, nlh_flags, 0,
-+					   nfea_tb, notified, extack);
-+		if (err || !vg || !vg->num_vlans || (use && !vlan_enabled))
- 			goto out;
- 
- 		/* We have vlans configured on this port and user didn't
++		if (br_opt_get(br, BROPT_VLAN_ENABLED)) {
++			vid = br_get_pvid(vg);
++			if (!vid) {
++				NL_SET_ERR_MSG_MOD(extack,
++						   "FDB refresh without a VLAN needs a PVID");
++				return -EINVAL;
++			}
++		}
++
++		err = __br_fdb_add(ndm, br, p, addr, nlh_flags, vid, nfea_tb,
++				   notified, extack);
+ 	} else {
+ 		err = __br_fdb_add(ndm, br, p, addr, nlh_flags, 0, nfea_tb,
+ 				   notified, extack);
