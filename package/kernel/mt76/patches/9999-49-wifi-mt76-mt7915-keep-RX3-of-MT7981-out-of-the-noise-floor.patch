@@ -1,0 +1,43 @@
+From: Andrea Pesaresi <andreapesaresi82@gmail.com>
+Date: Sat, 19 Dec 2026 20:00:00 +0100
+Subject: [PATCH] wifi: mt76: mt7915: keep RX3 of MT7981 out of the noise floor
+
+The noise of the survey is the average of the idle power histograms of
+all the RX chains of the band. On the 5 GHz radio of MT7981 that
+includes RX3, which takes no data. Its counters are not cleared on read
+like those of the data chains: they add up during a background CAC, on
+another channel, and stay there after its stop. They outweigh the two
+data chains by four orders of magnitude, so the survey shows what RX3
+saw during the last background CAC.
+
+On a GL-MT3000 on 100/80, almost three hours after the last background
+CAC:
+
+  chain 0   767 samples, all at -92 dBm or below
+  chain 1   140 samples, all at -92 dBm or below
+  RX3       18199812 samples, the same at every read, average -79.9 dBm
+  survey    noise -79 dBm
+
+Use the data chains only.
+
+Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
+---
+ mt7915/mac.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1194,6 +1194,13 @@ mt7915_phy_get_nf(struct mt7915_phy *phy
+ 			MT_WF_IRPI_NSS(0, nss + (idx << dev->dbdc_support)) :
+ 			MT_WF_IRPI_NSS_MT7916(idx, nss);
+ 
++		/* RX3 of MT7981 takes no data: its counters are not cleared
++		 * on read and keep what the last background CAC left there
++		 */
++		if (mt7915_mt7981_dedicated_cac_supported(phy) &&
++		    !(phy->mt76->antenna_mask & BIT(nss)))
++			continue;
++
+ 		for (i = 0; i < ARRAY_SIZE(nf_power); i++, reg += 4) {
+ 			val = mt76_rr(dev, reg);
+ 			sum += val * nf_power[i];
