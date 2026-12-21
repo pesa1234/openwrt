@@ -70,7 +70,7 @@ to nf_flow_table_path.c.
  	FLOW_OFFLOAD_DIR_REPLY = IP_CT_DIR_REPLY,
 --- a/net/netfilter/nf_flow_table_core.c
 +++ b/net/netfilter/nf_flow_table_core.c
-@@ -1020,6 +1020,10 @@ static struct notifier_block flow_offloa
+@@ -1022,6 +1022,10 @@ static struct notifier_block flow_offloa
  	.notifier_call	= nf_flow_table_netdev_event,
  };
  
