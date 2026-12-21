@@ -650,21 +650,21 @@ static void otto_stats_update_port_counters(struct otto_dsa_priv *priv, int port
 				  &mib_desc->tx_pause_frames);
 
 	/* prepare get_stats64 reply without requiring caller waiting for mutex */
-	spin_lock(&counters->link_stat_lock);
+	spin_lock_bh(&counters->link_stat_lock);
 	otto_stats_update_link(&counters->link_stat, counters);
-	spin_unlock(&counters->link_stat_lock);
+	spin_unlock_bh(&counters->link_stat_lock);
 }
 
 static void otto_stats_counters_lock_register(struct otto_dsa_priv *priv, int port)
 	__acquires(&priv->ports[port].counters.lock)
 {
-	spin_lock(&priv->ports[port].counters.lock);
+	spin_lock_bh(&priv->ports[port].counters.lock);
 }
 
 static void otto_stats_counters_unlock_register(struct otto_dsa_priv *priv, int port)
 	__releases(&priv->ports[port].counters.lock)
 {
-	spin_unlock(&priv->ports[port].counters.lock);
+	spin_unlock_bh(&priv->ports[port].counters.lock);
 }
 
 static void otto_stats_counters_lock_table(struct otto_dsa_priv *priv, int port __maybe_unused)
@@ -942,9 +942,9 @@ void otto_stats_get64(struct dsa_switch *ds, int port,
 		priv->stats->update_counters_atomically(priv, port);
 
 	/* retrieve prepared return data without potentially sleeping via mutex */
-	spin_lock(&counters->link_stat_lock);
+	spin_lock_bh(&counters->link_stat_lock);
 	memcpy(s, &counters->link_stat, sizeof(*s));
-	spin_unlock(&counters->link_stat_lock);
+	spin_unlock_bh(&counters->link_stat_lock);
 }
 
 void otto_stats_get_pause(struct dsa_switch *ds, int port,
@@ -995,16 +995,21 @@ int otto_stats_packet_cntr_alloc(struct otto_dsa_priv *priv)
 	 * allocator. Keep that range reserved so a route counter handed out
 	 * here cannot alias a flow's LOG entry.
 	 *
-	 * The offload is ingress-only, so PIE rule IDs currently populate
-	 * only the lower half of that range, and a route counter's LOG entry
-	 * (idx / 2) never dips below the upper half either. If egress PIE
-	 * rules are ever wired up, this reservation needs to grow so their
-	 * LOG entries stay clear of route counters too.
+	 * Ordinary ingress offload uses only the lower half of the PIE rule
+	 * IDs. Fasttrack also uses the upper half: reserve every implicit LOG
+	 * entry by skipping both packet-counter halves of each one. On RTL930x
+	 * that leaves no standalone counters; TC and flows use their own rule
+	 * IDs and ordinary routes use the separate L3 tables.
 	 */
-	if (priv->pie->rule_id_is_log_counter)
-		base = priv->pie->n_blocks * PIE_BLOCK_SIZE;
-
 	scoped_guard(mutex, &priv->reg_mutex) {
+		/* PIE preparation publishes its reservation under this same lock,
+		 * before changing any LOG entry or opening flow callbacks.
+		 */
+		if (priv->pie->rule_id_is_log_counter) {
+			base = priv->pie->n_blocks * PIE_BLOCK_SIZE;
+			if (READ_ONCE(priv->flow_pie_reserved))
+				base *= 2;
+		}
 		idx = find_next_bit(priv->packet_cntr_use_bm, priv->stats->n_counters * 2, base);
 		if (idx >= priv->stats->n_counters * 2) {
 			j = find_next_zero_bit(priv->octet_cntr_use_bm, priv->stats->n_counters,

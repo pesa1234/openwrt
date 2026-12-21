@@ -18,6 +18,10 @@
 /* The entries a family that routes through the PIE keeps for L3, from l3_first on */
 #define PIE_L3_RULES		512
 
+/* Fasttrack can reserve blocks 3..15; blocks 0..2 always remain with tc */
+#define RTL930X_PIE_FLOW_FIRST	(3 * PIE_BLOCK_SIZE)
+#define RTL930X_PIE_FLOW_END	(16 * PIE_BLOCK_SIZE)
+
 struct pie_rule;
 struct otto_dsa_priv;
 
@@ -31,7 +35,8 @@ struct otto_pie_cfg {
 
 	/* RTL83xx L3 and tag gate */
 	int l3_first;	/* first of the entries kept for L3 routes */
-	int gate_rules;	/* entries before those, kept for the tag gate */
+	int hold_rules;	/* temporary per-family traps before the routes */
+	int gate_rules;	/* tag gate before the traps and routes */
 	int (*rule_read)(struct otto_dsa_priv *priv, int idx, struct pie_rule *pr);
 	int (*rule_write)(struct otto_dsa_priv *priv, int idx, struct pie_rule *pr);
 	int (*rule_install)(struct otto_dsa_priv *priv, struct pie_rule *pr, int idx);
@@ -42,11 +47,15 @@ extern const struct otto_pie_cfg otto_pie_839x_cfg;
 extern const struct otto_pie_cfg otto_pie_930x_cfg;
 extern const struct otto_pie_cfg otto_pie_931x_cfg;
 
+int otto_pie_838x_l3_lookup(struct otto_dsa_priv *priv, u8 families);
+int otto_pie_839x_l3_lookup(struct otto_dsa_priv *priv, u8 families);
 int otto_pie_83xx_l3_rule_read(struct otto_dsa_priv *priv, int row, struct pie_rule *pr);
 int otto_pie_83xx_l3_rule_write(struct otto_dsa_priv *priv, int row, struct pie_rule *pr);
 int otto_pie_83xx_gate_rule_write(struct otto_dsa_priv *priv, int i, struct pie_rule *pr);
 
 void otto_pie_839x_rule_dump(struct pie_rule *pr);
 void otto_pie_930x_rule_dump_raw(u32 r[]);
+int otto_pie_930x_flow_reserve(struct otto_dsa_priv *priv);
+void otto_pie_930x_flow_release(struct otto_dsa_priv *priv);
 
 #endif /* _OTTO_PIE_H */

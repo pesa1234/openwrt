@@ -25,6 +25,7 @@
 #include "otto_mirror.h"
 #include "otto_pie.h"
 #include "otto_qos.h"
+#include "otto_rma.h"
 #include "otto_stats.h"
 #include "otto_storm.h"
 #include "otto_stp.h"
@@ -32,37 +33,6 @@
 
 #define MAX_PRIOS 8
 #define MAX_INTF_MTUS 8
-
-/* special port action controls */
-/* values:
- *      0 = FORWARD (default)
- *      1 = DROP
- *      2 = TRAP2CPU
- *      3 = FLOOD IN ALL PORT
- *
- *      Register encoding.
- *      offset = CTRL + (port >> 4) << 2
- *      value/mask = 3 << ((port & 0xF) << 1)
- */
-
-typedef enum {
-	BPDU = 0,
-	PTP,
-	PTP_UDP,
-	PTP_ETH2,
-	LLDP,
-	EAPOL,
-	GRATARP,
-} rma_ctrl_t;
-
-typedef enum {
-	FORWARD = 0,
-	DROP,
-	TRAP2CPU,
-	FLOODALL,
-	TRAP2MASTERCPU,
-	COPY2CPU,
-} action_type_t;
 
 struct otto_dsa_qdisc_stats {
 	u64 tx_bytes;
@@ -378,11 +348,8 @@ struct otto_dsa_cfg {
 	int isr_port_link_sts_chg;
 	int imr_port_link_sts_chg;
 	int imr_glb;
-	u8 num_lag_ids;
 	u8 cpu_port;
 	u8 port_ignore;
-	int trk_ctrl;
-	int trk_hash_ctrl;
 	void (*vlan_tables_read)(u32 vlan, struct otto_vlan_info *info);
 	void (*vlan_set_tagged)(u32 vlan, struct otto_vlan_info *info);
 	void (*vlan_set_untagged)(u32 vlan, u64 portmask);
@@ -395,11 +362,13 @@ struct otto_dsa_cfg {
 	void (*vlan_set_egr_filter)(struct otto_dsa_priv *priv, int port, enum egr_filter state);
 
 	const struct otto_l2_cfg *l2;
+	const struct otto_lag_cfg *lag;
 	const struct otto_led_cfg *led;
 	const struct otto_mac_cfg *mac;
 	const struct otto_mirror_cfg *mirror;
 	const struct otto_pie_cfg *pie;
 	const struct otto_qos_cfg *qos;
+	const struct otto_rma_cfg *rma;
 	const struct otto_stats_cfg *stats;
 	const struct otto_storm_cfg *storm;
 	const struct otto_stp_cfg *stp;
@@ -409,8 +378,6 @@ struct otto_dsa_cfg {
 	int (*port_rate_police_del)(struct dsa_switch *ds, int port, struct flow_cls_offload *cls,
 				    bool ingress);
 	void (*print_matrix)(struct otto_dsa_priv *priv);
-	int rma_bpdu_fld_pmask;
-	int spcl_trap_eapol_ctrl;
 	u32 vlan_port_aft;
 	u32 vlan_port_igr_fltr;
 	int vlan_port_tag_ctrl;
@@ -419,42 +386,10 @@ struct otto_dsa_cfg {
 	void (*vlan_fwd_on_inner)(struct otto_dsa_priv *priv, int port, bool is_set);
 	void (*vlan_qinq_setup)(struct otto_dsa_priv *priv);
 	void (*vlan_port_qinq_set)(struct otto_dsa_priv *priv, int port, bool enable);
-	void (*set_receive_management_action)(struct otto_dsa_priv *priv, int port,
-					      rma_ctrl_t type, action_type_t action);
 	int (*tc_egress_shaper_set)(struct otto_dsa_priv *priv, int port, int queue,
 				    u64 rate_bytes_ps, u32 burst);
 	u32 tc_max_burst;
 	int sflow_ctrl;
-	int (*trk_mbr_ctr)(int group);
-	void (*lag_switch_init)(struct otto_dsa_priv *priv);
-	void (*prepare_lag_fdb)(struct otto_l2_entry *e, int lag_group);
-	int (*lag_set_port_members)(struct otto_dsa_priv *priv, int group, u64 members,
-				    struct netdev_lag_upper_info *info);
-	/**
-	 * @lag_tx_uses_member_mask: Write only LAG members with lag_tx_enabled
-	 * to the trunk member mask and keep the others blocking in hardware
-	 * STP.
-	 */
-	bool lag_tx_uses_member_mask;
-	/**
-	 * @lag_offload_l34: Offload bonds with xmit_hash_policy layer3+4; the
-	 * hash setup of this family programs the L4 port bits.
-	 */
-	bool lag_offload_l34;
-	int (*lag_setup_algomask)(struct otto_dsa_priv *priv, int group,
-				  struct netdev_lag_upper_info *info);
-	int (*lag_set_distribution_algorithm)(struct otto_dsa_priv *priv,
-					      int group, int algoidx,
-					      u32 algomask);
-	void (*lag_set_local_group_id)(struct otto_dsa_priv *priv,
-				       int local_group, int global_group, bool valid);
-	void (*lag_write_data)(u32 data[], struct otto_lag_93xx_entry *e);
-	void (*lag_fill_data)(u32 data[], struct otto_lag_93xx_entry *e);
-	void (*lag_set_local_port2group)(struct otto_dsa_priv *priv,
-					 int group, int port, bool valid);
-	void (*lag_set_port2group)(int group, int port, bool valid);
-	int (*lag_table)(void);
-	void (*lag_sync_tables)(struct otto_dsa_priv *priv);
 };
 
 struct otto_dsa_priv {
@@ -476,15 +411,18 @@ struct otto_dsa_priv {
 	int mirror_group_flower[4];	/* flower rules mirroring through each group */
 	const struct otto_dsa_cfg *r;
 	const struct otto_l2_cfg *l2;
+	const struct otto_lag_cfg *lag;
 	const struct otto_led_cfg *led;
 	const struct otto_mac_cfg *mac;
 	const struct otto_mirror_cfg *mirror;
 	const struct otto_pie_cfg *pie;
 	const struct otto_qos_cfg *qos;
+	const struct otto_rma_cfg *rma;
 	const struct otto_stats_cfg *stats;
 	const struct otto_storm_cfg *storm;
 	const struct otto_stp_cfg *stp;
 	struct otto_l3_ctrl *l3_ctrl;
+	bool flow_pie_reserved;
 	u64 irq_mask;
 	struct dentry *stats_dbgfs_dir;
 
@@ -569,7 +507,7 @@ struct otto_dsa_priv {
 	 * @msts: MSTI to HW MST slot allocations. index 0 is for HW slot 1 because CIST is
 	 * not stored in @msts
 	 */
-	struct rtldsa_mst msts[];
+	struct otto_stp_mst msts[];
 };
 
 struct fdb_update_work {
@@ -581,6 +519,7 @@ struct fdb_update_work {
 int otto_dsa_fast_age(struct otto_dsa_priv *priv, int port, int vid);
 void rtldsa_port_fast_age(struct dsa_switch *ds, int port);
 int otto_dsa_port_from_netdev(const struct net_device *dev, struct otto_dsa_priv *priv);
+int otto_dsa_num_user_ports(struct otto_dsa_priv *priv);
 
 /*
  * TODO: The following functions are currently not in use. So compiler will complain if

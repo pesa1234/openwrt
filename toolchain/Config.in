@@ -341,14 +341,14 @@ menuconfig RUST_TOOLCHAINOPTS
 
 choice
 	prompt "Rust toolchain" if RUST_TOOLCHAINOPTS
-	default RUST_TOOLCHAIN_BUILD if TARGET_mpc85xx
+	default RUST_TOOLCHAIN_BUILD if TARGET_mpc85xx || !HOST_HAS_PREBUILT_RUST
 	default RUST_TOOLCHAIN_PREBUILT
 	help
-	  With None, Rust packages build with rust/host of the packages
-	  feed. After switching from None to a Rust toolchain in a tree
-	  where rust/host was built, run "make package/rust/host/clean":
-	  its cargo comes first in PATH and is otherwise used by tools
-	  that run cargo from PATH, such as maturin.
+	  With None, no Rust packages are available. A tree in which
+	  rust/host of the packages feed was built keeps its cargo in
+	  the host directory of the target staging directory, which
+	  comes first in PATH and is otherwise used by tools that run
+	  cargo from PATH, such as maturin: run "make clean" once.
 
 	config RUST_TOOLCHAIN_NONE
 		bool "None"
@@ -361,7 +361,7 @@ choice
 
 	config RUST_TOOLCHAIN_PREBUILT
 		bool "Use prebuilt Rust toolchain"
-		depends on !TARGET_mpc85xx
+		depends on !TARGET_mpc85xx && HOST_HAS_PREBUILT_RUST
 		select USE_RUST_PREBUILT
 		help
 		  Downloads rustc, cargo, the host rust-std, rust-src and
@@ -374,7 +374,7 @@ choice
 
 	config RUST_TOOLCHAIN_HOST
 		bool "Use host Rust toolchain"
-		depends on !TARGET_mpc85xx
+		depends on !TARGET_mpc85xx && HOST_HAS_PREBUILT_RUST
 		select USE_RUST_HOST
 		help
 		  Installs rustc, cargo, rust-src and llvm-tools from a
@@ -424,13 +424,13 @@ config KERNEL_RUST
 	depends on aarch64 || (arm && arm_v7 && !BIG_ENDIAN && !KERNEL_KASAN) \
 		|| (loongarch64 && !KERNEL_KASAN) || x86_64
 	select BUILD_BINDGEN
-	default y if USE_LLVM_HOST || USE_LLVM_PREBUILT || BUILDBOT
+	default y if EXPERIMENTAL && (USE_LLVM_HOST || USE_LLVM_PREBUILT || BUILDBOT)
 	help
 	  Builds bindgen and passes RUSTC/BINDGEN/RUST_LIB_SRC to the kernel
 	  Kbuild, enabling CONFIG_RUST to be selected in the kernel .config.
 	  riscv64 is excluded: kernel Rust on riscv64 requires CC_IS_CLANG.
-	  On by default with a host or prebuilt LLVM toolchain, and on the
-	  buildbots, as bindgen needs libclang.
+	  On by default with EXPERIMENTAL, given a host or prebuilt LLVM
+	  toolchain or a buildbot build, as bindgen needs libclang.
 
 config BUILD_BINDGEN
 	bool
@@ -486,12 +486,16 @@ config USE_LLVM_BUILD
 	default y if !DEVEL && NEED_BPF_TOOLCHAIN && (BUILDBOT || !HAS_PREBUILT_LLVM_TOOLCHAIN)
 	bool
 
+# Build hosts with prebuilt components pinned in include/rust-values.mk
+config HOST_HAS_PREBUILT_RUST
+	def_bool $(shell, ./config/check-rust-prebuilt.sh)
+
 config USE_RUST_BUILD
-	default y if !RUST_TOOLCHAINOPTS && TARGET_mpc85xx
+	default y if !RUST_TOOLCHAINOPTS && (TARGET_mpc85xx || !HOST_HAS_PREBUILT_RUST)
 	bool
 
 config USE_RUST_PREBUILT
-	default y if !RUST_TOOLCHAINOPTS && !TARGET_mpc85xx
+	default y if !RUST_TOOLCHAINOPTS && !TARGET_mpc85xx && HOST_HAS_PREBUILT_RUST
 	bool
 
 config USE_RUST_HOST
