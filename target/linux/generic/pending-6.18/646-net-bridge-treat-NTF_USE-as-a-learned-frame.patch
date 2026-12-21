@@ -70,7 +70,7 @@ Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
 +		/* Same as a frame without a VLAN tag: it refreshes one entry,
 +		 * the one of VID 0 or, with VLAN filtering, of the PVID.
 +		 */
-+		if (br_opt_get(br, BROPT_VLAN_ENABLED)) {
++		if (p && br_opt_get(br, BROPT_VLAN_ENABLED)) {
 +			vid = br_get_pvid(vg);
 +			if (!vid) {
 +				NL_SET_ERR_MSG_MOD(extack,
