@@ -18,7 +18,7 @@ VLAN device a zone uses as well as the devices below it.
 
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc
-@@ -473,6 +473,11 @@
+@@ -477,6 +477,11 @@
  	return [ devname, `${devname}.sta*` ];
  }
  
@@ -27,10 +27,10 @@ VLAN device a zone uses as well as the devices below it.
 +		match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1];
 +}
 +
- function resolve_lower_devices(devstatus, devname, use_prefix) {
- 	let dir = fs.opendir(`/sys/class/net/${devname}`);
- 	let devs = [];
-@@ -579,9 +584,22 @@
+ function resolve_lower_devices(devstatus, devname, use_prefix, seen) {
+ 	seen ??= {};
+ 
+@@ -692,9 +697,22 @@
  		for (let zone in this.zones())
  			push(related, ...zone.related_physdevs, ...zone.related_l3devs);
  
@@ -54,7 +54,7 @@ VLAN device a zone uses as well as the devices below it.
  		// devices a zone names directly, such as a bridge of a container
  		// runtime; a wildcard becomes a name prefix, which needs Linux 6.17
  		for (let zone in this.zones())
-@@ -2147,6 +2165,7 @@
+@@ -2402,6 +2420,7 @@
  			disable_ipv6: [ "bool", null, UNSUPPORTED ],
  			flow_offloading: [ "bool", "0" ],
  			flow_offloading_hw: [ "bool", "0" ],
