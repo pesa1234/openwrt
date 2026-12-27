@@ -10,7 +10,7 @@ extra_command "runtime_aql" "Show the Wi-Fi AQL limits of every radio"
 extra_command "run_deferred" "Run the deferred boot-time setup"
 extra_command "rps_apply" "Set RPS again for every network device"
 extra_command "rps_dev" "Set RPS for a network device created after the setup"
-extra_command "sqm_test" "Prepare the router for the SQM line test (start, keep, stop)"
+extra_command "sqm_test" "Prepare the router for the SQM line test (start, keep, stop, queue)"
 
 # A VPN tunnel, whatever its name: WireGuard hands what it decrypts to the
 # stack from one NAPI per peer, OpenVPN DCO (ovpn) from its GRO cells, and a
@@ -1346,8 +1346,11 @@ sqm_flow_offloading_setup()
 #	the page is still there
 #   stop
 #	undo both
+#   queue INTERFACE
+#	only print how many packets the SQM queue of the interface has let
+#	through and dropped so far in the download, or nothing without one
 #
-# They print the state of SQM (suspended or active) and how many test
+# The others print the state of SQM (suspended or active) and how many test
 # connections left from DEVICE; start adds "wifi" for a client on this
 # router's Wi-Fi. A guard undoes everything when the page has not sent
 # "keep" for SQM_TEST_KEEP seconds (it was closed, or it lost the router),
@@ -1507,6 +1510,16 @@ sqm_test_state()
 	echo "$state ${count:-0} $(cat $SQM_TEST_DIR/wifi 2>/dev/null)"
 }
 
+sqm_test_queue()
+{
+	case "$1" in ''|*[!a-zA-Z0-9_.@-]*) return 1 ;; esac
+
+	# On the IFB of sqm-scripts, with the name it gives it. The first one is
+	# the root, which counts the queues below too.
+	tc -s qdisc show dev "$(printf 'ifb4%s' "$1" | head -c 15)" 2>/dev/null |
+		awk '/^ *Sent / { print $4, $7 + 0; exit }'
+}
+
 sqm_test_start()
 {
 	local mode="$1" client="${2#::ffff:}" dev="$3" gw4="$4" gw6="$5" now id f
@@ -1583,8 +1596,11 @@ sqm_test()
 			logger -t advanced_setup "SQM line test: ended"
 		return 0
 		;;
+	queue)
+		sqm_test_queue "$2"
+		;;
 	*)
-		echo "Usage: $0 sqm_test start|keep|stop"
+		echo "Usage: $0 sqm_test start|keep|stop|queue"
 		return 1
 		;;
 	esac
