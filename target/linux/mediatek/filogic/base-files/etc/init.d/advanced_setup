@@ -10,6 +10,7 @@ extra_command "runtime_aql" "Show the Wi-Fi AQL limits of every radio"
 extra_command "run_deferred" "Run the deferred boot-time setup"
 extra_command "rps_apply" "Set RPS again for every network device"
 extra_command "rps_dev" "Set RPS for a network device created after the setup"
+extra_command "sqm_test" "Prepare the router for the SQM line test (start, keep, stop)"
 
 # A VPN tunnel, whatever its name: WireGuard hands what it decrypts to the
 # stack from one NAPI per peer, OpenVPN DCO (ovpn) from its GRO cells, and a
@@ -1332,6 +1333,261 @@ sqm_flow_offloading_setup()
 		"Software flow offloading of the shaped downloads"
 	set_bool_param /sys/module/ifb/parameters/direct_xmit "$state" \
 		"IFB hand-back from the qdisc's dequeue"
+}
+
+# SQM line test, for LuCI's Advanced -> SQM Line Test: the browser loads the
+# line, and the router does the rest here.
+#
+#   start suspend|shape CLIENT DEVICE GATEWAY4 GATEWAY6 HOST...
+#	send the client's new connections to the test servers out of DEVICE,
+#	and with "suspend" stop the running SQM queues; a gateway is an
+#	address, "dev" (none needed: PPP, tunnels) or "-" (no such protocol)
+#   keep
+#	the page is still there
+#   stop
+#	undo both
+#
+# They print the state of SQM (suspended or active) and how many test
+# connections left from DEVICE; start adds "wifi" for a client on this
+# router's Wi-Fi. A guard undoes everything when the page has not sent
+# "keep" for SQM_TEST_KEEP seconds (it was closed, or it lost the router),
+# and after SQM_TEST_MAX seconds in any case.
+SQM_TEST_DIR=/var/run/advanced-sqm-test
+SQM_TEST_KEEP=15
+SQM_TEST_MAX=120
+# Bit 30, which pbr (0x00ff0000) and mwan3 (0x3f00) leave alone, and a rule
+# before theirs.
+SQM_TEST_MARK=0x40000000
+SQM_TEST_TABLE=7301
+SQM_TEST_PREF=100
+
+sqm_test_now()
+{
+	cut -d. -f1 /proc/uptime
+}
+
+sqm_test_unsteer()
+{
+	local family
+
+	nft delete table inet advanced_sqm_test 2>/dev/null
+	for family in -4 -6; do
+		ip $family rule del pref $SQM_TEST_PREF 2>/dev/null
+		ip $family route flush table $SQM_TEST_TABLE 2>/dev/null
+	done
+}
+
+sqm_test_route()
+{
+	local family="$1" dev="$2" gateway="$3"
+
+	case "$gateway" in
+	dev) ip $family route replace default dev "$dev" table $SQM_TEST_TABLE ;;
+	-) ip $family route replace unreachable default table $SQM_TEST_TABLE ;;
+	*) ip $family route replace default via "$gateway" dev "$dev" onlink table $SQM_TEST_TABLE ;;
+	esac && ip $family rule add pref $SQM_TEST_PREF \
+		fwmark $SQM_TEST_MARK/$SQM_TEST_MARK lookup $SQM_TEST_TABLE
+}
+
+# The addresses of the given type (a, aaaa) of all the hosts, at once as one
+# may not answer.
+sqm_test_resolve()
+{
+	local type="$1" host
+
+	shift
+	(
+		for host; do
+			nslookup -type=$type "$host" 2>/dev/null |
+				awk '/^Name:/ { f = 1 } f && /^Address/ { print $NF }' &
+		done
+		wait
+	) | sort -u
+}
+
+# Only the new connections, as the others would lose their address
+# translation on another device: the page closes the ones it had.
+sqm_test_steer()
+{
+	local client="$1" dev="$2" gw4="$3" gw6="$4" mac match v4 v6 rule6
+
+	shift 4
+	v4=$(sqm_test_resolve a "$@" | grep -v : | tr '\n' ,)
+	v6=$(sqm_test_resolve aaaa "$@" | grep : | tr '\n' ,)
+	[ -n "$v4" ] || {
+		echo "The router can't resolve the names of the test servers"
+		return 1
+	}
+
+	# By MAC address, as the browser may choose IPv6 for the test and
+	# IPv4 for LuCI, or the other way round.
+	mac=$(ip neigh show "$client" 2>/dev/null |
+		sed -n 's/.* lladdr \([0-9a-f:]*\).*/\1/p' | head -n 1)
+	case "$mac,$client" in
+	,*:*) match="ip6 saddr $client" ;;
+	,*) match="ip saddr $client" ;;
+	*) match="ether saddr $mac" ;;
+	esac
+
+	[ -z "$v6" ] ||
+		rule6="ct state new $match ip6 daddr { $v6 } tcp dport 443 ct mark set ct mark | $SQM_TEST_MARK"
+
+	nft -f - <<-EOF || return 1
+	table inet advanced_sqm_test {
+		chain prerouting {
+			type filter hook prerouting priority mangle + 5; policy accept;
+			ct state new $match ip daddr { $v4 } tcp dport 443 ct mark set ct mark | $SQM_TEST_MARK
+			$rule6
+			ct direction original ct mark & $SQM_TEST_MARK == $SQM_TEST_MARK meta mark set meta mark | $SQM_TEST_MARK
+		}
+		chain postrouting {
+			type filter hook postrouting priority mangle + 5; policy accept;
+			oifname "$dev" ct state new ct mark & $SQM_TEST_MARK == $SQM_TEST_MARK counter
+		}
+	}
+	EOF
+
+	sqm_test_route -4 "$dev" "$gw4" || return 1
+	sqm_test_route -6 "$dev" "$gw6" 2>/dev/null
+
+	if [ -n "$mac" ] && sqm_test_wifi "$mac"; then
+		echo wifi > "$SQM_TEST_DIR/wifi"
+	fi
+	return 0
+}
+
+sqm_test_wifi()
+{
+	local ap
+
+	for ap in $(ubus list 'hostapd.*' 2>/dev/null); do
+		ubus call "$ap" get_clients 2>/dev/null | grep -qi "\"$1\"" && return 0
+	done
+	return 1
+}
+
+# Whoever renames the directory undoes the rest, so that the guard and
+# "stop" can't both do it.
+sqm_test_undo()
+{
+	local dir="$SQM_TEST_DIR.$$.$1" iface
+
+	mv "$SQM_TEST_DIR" "$dir" 2>/dev/null || return 1
+	sqm_test_unsteer
+	while read -r iface; do
+		/usr/lib/sqm/run.sh start "$iface" </dev/null >/dev/null 2>&1
+	done < "$dir/ifaces"
+	rm -rf "$dir"
+}
+
+sqm_test_guard()
+{
+	local id="$1" end="$2" now deadline
+
+	trap '' HUP
+	while [ "$(cat $SQM_TEST_DIR/id 2>/dev/null)" = "$id" ]; do
+		now=$(sqm_test_now)
+		deadline=$(cat $SQM_TEST_DIR/deadline 2>/dev/null)
+		if [ "$now" -ge "${deadline:-$end}" ] || [ "$now" -ge "$end" ]; then
+			sqm_test_undo guard &&
+				logger -t advanced_setup "SQM line test: not ended by the page, undone"
+			return 0
+		fi
+		sleep 1
+	done
+}
+
+sqm_test_state()
+{
+	local state=suspended count
+
+	ls /var/run/sqm/*.state >/dev/null 2>&1 && state=active
+	count=$(nft list chain inet advanced_sqm_test postrouting 2>/dev/null |
+		sed -n 's/.*counter packets \([0-9]*\).*/\1/p')
+	echo "$state ${count:-0} $(cat $SQM_TEST_DIR/wifi 2>/dev/null)"
+}
+
+sqm_test_start()
+{
+	local mode="$1" client="${2#::ffff:}" dev="$3" gw4="$4" gw6="$5" now id f
+
+	[ $# -gt 5 ] && shift 5 || shift $#
+
+	[ -x /usr/lib/sqm/run.sh ] || {
+		echo "sqm-scripts is not installed"
+		return 1
+	}
+	case "$mode" in suspend|shape) ;; *) mode= ;; esac
+	case "$client" in ''|127.*|::1|*[!0-9a-fA-F.:]*) client= ;; esac
+	case "$dev" in ''|*[!a-zA-Z0-9_.@-]*) dev= ;; esac
+	case "$gw4" in dev|-) ;; ''|*[!0-9.]*) gw4= ;; esac
+	case "$gw6" in dev|-) ;; ''|*[!0-9a-fA-F:]*) gw6= ;; esac
+	case "$*" in *[!a-zA-Z0-9.\ -]*) set -- ;; esac
+	[ -n "$mode" ] && [ -n "$client" ] && [ -n "$gw4" ] && [ -n "$gw6" ] &&
+	[ -n "$dev" ] && [ -d "/sys/class/net/$dev" ] && [ $# -gt 0 ] || {
+		echo "Wrong arguments, or no such device"
+		return 1
+	}
+
+	# One left by a page that was closed.
+	sqm_test_undo start
+	sqm_test_unsteer
+
+	now=$(sqm_test_now)
+	id="$now.$$"
+	mkdir -p "$SQM_TEST_DIR" || return 1
+	: > "$SQM_TEST_DIR/ifaces"
+	if [ "$mode" = suspend ]; then
+		for f in /var/run/sqm/*.state; do
+			[ -f "$f" ] || continue
+			f="${f##*/}"
+			echo "${f%.state}"
+		done > "$SQM_TEST_DIR/ifaces"
+	fi
+	echo $((now + SQM_TEST_KEEP)) > "$SQM_TEST_DIR/deadline"
+	echo "$id" > "$SQM_TEST_DIR/id"
+	(
+		# procd's lock, or the next command waits until the guard ends.
+		exec 1000>&-
+		sqm_test_guard "$id" $((now + SQM_TEST_MAX))
+	) </dev/null >/dev/null 2>&1 &
+
+	sqm_test_steer "$client" "$dev" "$gw4" "$gw6" "$@" 2>&1 || {
+		sqm_test_undo start
+		return 1
+	}
+
+	[ "$mode" = shape ] || /usr/lib/sqm/run.sh stop </dev/null >/dev/null 2>&1
+	logger -t advanced_setup "SQM line test: $client out of $dev, mode $mode"
+	sqm_test_state
+}
+
+sqm_test()
+{
+	case "$1" in
+	start)
+		shift
+		sqm_test_start "$@"
+		;;
+	keep)
+		[ -d "$SQM_TEST_DIR" ] || {
+			echo gone
+			return 0
+		}
+		echo $(($(sqm_test_now) + SQM_TEST_KEEP)) > "$SQM_TEST_DIR/deadline"
+		sqm_test_state
+		;;
+	stop)
+		sqm_test_state
+		sqm_test_undo stop &&
+			logger -t advanced_setup "SQM line test: ended"
+		return 0
+		;;
+	*)
+		echo "Usage: $0 sqm_test start|keep|stop"
+		return 1
+		;;
+	esac
 }
 
 usb_setup()
