@@ -240,10 +240,10 @@ static bool rteth_93xx_decode_tag(struct rteth_frag *frag, struct rteth_dsa_tag 
 	t->crc_error = frag->cpu_tag[1] & BIT(6);
 	/* A frame trapped for its unknown source address, as on a locked port,
 	 * sets NEW_SA and has no reason. One trapped because its source address
-	 * moved from another port sets L2_DYN_PMV.
+	 * moved from another port sets L2_STC_PMV or L2_DYN_PMV.
 	 */
 	t->l2_offloaded = !((t->reason >= 19 && t->reason <= 28) || t->reason == 55 ||
-			    (!t->reason && frag->cpu_tag[6] & (BIT(7) | BIT(4))));
+			    (!t->reason && frag->cpu_tag[6] & (BIT(7) | BIT(5) | BIT(4))));
 
 	if (t->reason != 63)
 		pr_debug("%s: Reason %d, port %d, queue %d\n", __func__, t->reason, t->port, t->queue);
@@ -841,6 +841,50 @@ static void rteth_disable_napi(struct rteth_ctrl *ctrl)
 		napi_disable(&ctrl->rx_info[i].napi);
 }
 
+static void rteth_start_tx(struct rteth_ctrl *ctrl)
+{
+	guard(spinlock_bh)(&ctrl->tx_lock);
+
+	ctrl->reset_state = RTETH_RESET_IDLE;
+	netif_tx_start_all_queues(ctrl->dev);
+}
+
+static void rteth_disable_reset(struct rteth_ctrl *ctrl)
+{
+	guard(spinlock_bh)(&ctrl->tx_lock);
+
+	ctrl->reset_state = RTETH_RESET_DISABLED;
+}
+
+static void rteth_stop_tx(struct rteth_ctrl *ctrl)
+{
+	/* Drop tx_lock before netif_tx_disable() takes tx_global_lock. */
+	rteth_disable_reset(ctrl);
+
+	/* The reset worker takes RTNL and can itself call rteth_stop(). */
+	cancel_work(&ctrl->reset_work);
+	netif_tx_disable(ctrl->dev);
+}
+
+static void rteth_schedule_reset(struct rteth_ctrl *ctrl)
+{
+	guard(spinlock)(&ctrl->tx_lock);
+
+	if (ctrl->reset_state != RTETH_RESET_IDLE)
+		return;
+
+	ctrl->reset_state = RTETH_RESET_PENDING;
+	netif_tx_stop_all_queues(ctrl->dev);
+	schedule_work(&ctrl->reset_work);
+}
+
+static bool rteth_reset_pending(struct rteth_ctrl *ctrl)
+{
+	guard(spinlock_bh)(&ctrl->tx_lock);
+
+	return ctrl->reset_state == RTETH_RESET_PENDING;
+}
+
 static int rteth_open(struct net_device *dev)
 {
 	struct rteth_ctrl *ctrl = netdev_priv(dev);
@@ -860,7 +904,7 @@ static int rteth_open(struct net_device *dev)
 	rteth_set_max_packet_length(ctrl);
 	rteth_enable_all_rx_irqs(ctrl);
 	ctrl->cfg->hw_en_rxtx(ctrl);
-	netif_tx_start_all_queues(dev);
+	rteth_start_tx(ctrl);
 
 	return 0;
 }
@@ -912,7 +956,7 @@ static int rteth_stop(struct net_device *dev)
 {
 	struct rteth_ctrl *ctrl = netdev_priv(dev);
 
-	netif_tx_stop_all_queues(dev);
+	rteth_stop_tx(ctrl);
 	phylink_stop(ctrl->phylink);
 	rteth_hw_stop(ctrl);
 	rteth_disable_napi(ctrl);
@@ -1067,7 +1111,8 @@ static void rteth_reset_work(struct work_struct *work)
 
 	rtnl_lock();
 
-	if (!netif_running(dev))
+	/* A stop and reopen may have superseded this timeout while we waited. */
+	if (!rteth_reset_pending(ctrl) || !netif_running(dev))
 		goto out;
 
 	rteth_stop(dev);
@@ -1088,8 +1133,7 @@ static void rteth_tx_timeout(struct net_device *dev, unsigned int txqueue)
 {
 	struct rteth_ctrl *ctrl = netdev_priv(dev);
 
-	netif_tx_stop_all_queues(dev);
-	schedule_work(&ctrl->reset_work);
+	rteth_schedule_reset(ctrl);
 }
 
 static int rteth_get_dsa_port(struct sk_buff *skb, struct net_device *dev)
@@ -1191,15 +1235,15 @@ static int rteth_start_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	regmap_write(ctrl->map, ctrl->cfg->dma_if_ctrl, val | RTETH_TX_TRIGGER(ctrl, ring));
 
-	dev->stats.tx_packets++;
-	dev->stats.tx_bytes += len - ETH_FCS_LEN;
-
 	spin_unlock(&ctrl->tx_lock);
+
+	dev_sw_netstats_tx_add(dev, 1, len - ETH_FCS_LEN);
 
 	return NETDEV_TX_OK;
 }
 
-static struct sk_buff *rteth_create_skb(struct rteth_rx_info *rx, struct rteth_frag *frag)
+static struct sk_buff *rteth_create_skb(struct rteth_rx_info *rx, struct rteth_frag *frag,
+				       unsigned int len)
 {
 	unsigned int offset = rx->offset[rx->slot];
 	struct page *page = rx->page[rx->slot];
@@ -1209,8 +1253,8 @@ static struct sk_buff *rteth_create_skb(struct rteth_rx_info *rx, struct rteth_f
 	struct rteth_dsa_tag tag = {};
 	struct sk_buff *skb;
 
-	page_pool_dma_sync_for_cpu(rx->pool, page, offset + ctrl->rx_headroom, frag->len);
-	skb = ctrl->create_skb(rx, page, offset, frag->len);
+	page_pool_dma_sync_for_cpu(rx->pool, page, offset + ctrl->rx_headroom, len);
+	skb = ctrl->create_skb(rx, page, offset, len);
 	if (unlikely(!skb)) {
 		page_pool_put_full_page(rx->pool, page, true);
 		return NULL;
@@ -1280,7 +1324,7 @@ static int rteth_hw_receive(struct rteth_rx_info *rx_info, int budget)
 			break;
 
 		frag = &rx_data->frag[slot];
-		len = frag->len;
+		len = READ_ONCE(frag->len);
 		is_head = !more;
 		more = frag->more;
 		if (!more)
@@ -1314,7 +1358,7 @@ static int rteth_hw_receive(struct rteth_rx_info *rx_info, int budget)
 		}
 
 		if (is_head) {
-			skb = rteth_create_skb(rx_info, frag);
+			skb = rteth_create_skb(rx_info, frag, len);
 			if (unlikely(!skb)) {
 				netdev_err(dev, "skb creation failed\n");
 				rx_dropped++;
@@ -1356,11 +1400,18 @@ recycle:
 
 	spin_lock(&ctrl->rx_lock);
 	ctrl->cfg->update_counter(ctrl, rx_info->id, work_done);
-	dev->stats.rx_packets += rx_packets;
 	dev->stats.rx_dropped += rx_dropped;
 	dev->stats.rx_errors += rx_errors;
-	dev->stats.rx_bytes += rx_bytes;
 	spin_unlock(&ctrl->rx_lock);
+
+	if (rx_packets) {
+		struct pcpu_sw_netstats *tstats = this_cpu_ptr(dev->tstats);
+
+		u64_stats_update_begin(&tstats->syncp);
+		u64_stats_add(&tstats->rx_bytes, rx_bytes);
+		u64_stats_add(&tstats->rx_packets, rx_packets);
+		u64_stats_update_end(&tstats->syncp);
+	}
 
 	rx_info->skb = skb;
 	rx_info->more = more;
@@ -1833,6 +1884,7 @@ static int rteth_probe(struct platform_device *pdev)
 	dev->features = NETIF_F_RXCSUM;
 	dev->hw_features = NETIF_F_RXCSUM;
 	dev->netdev_ops = &rteth_netdev_ops;
+	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 
 	/* Obtain device IRQ number */
 	dev->irq = platform_get_irq(pdev, 0);

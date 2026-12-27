@@ -2,6 +2,12 @@
 
 #include <dt-bindings/thermal/thermal.h>
 
+&apc_cpr {
+	vdd-supply = <&s3>;
+
+	status = "okay";
+};
+
 &cpu0_thermal {
 	trips {
 		cpu0_passive_low: cpu-passive-low {
@@ -165,4 +171,10 @@
 					 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 		};
 	};
+};
+
+&npu_cpr {
+	vdd-supply = <&s4>;
+
+	status = "okay";
 };

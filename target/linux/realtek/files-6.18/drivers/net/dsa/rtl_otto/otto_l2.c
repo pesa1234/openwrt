@@ -2,6 +2,7 @@
 
 #include <asm/mach-rtl-otto/mach-rtl-otto.h>
 #include <linux/etherdevice.h>
+#include <linux/math64.h>
 #include <linux/regmap.h>
 #include <linux/soc/realtek/otto_table.h>
 #include <linux/string.h>
@@ -51,8 +52,10 @@
 #define RTL930X_L2_AGE_CTRL			(0x8FDC)
 #define RTL930X_L2_BC_FLD_PMSK			(0x9068)
 #define RTL930X_L2_CTRL				(0x8FD8)
+#define RTL930X_L2_CTRL_L2_STT_MV_REF		BIT(13)
 #define RTL930X_L2_CTRL_LUTCAM_EN		BIT(12)
 #define RTL930X_L2_GLB_STT_PORT_MV_ACT		(0x9044)
+#define RTL930X_L2_GLB_STT_PORT_MV_LRN		(0x9048)
 #define RTL930X_L2_LRN_CONSTRT_CTRL		(0x909c)
 #define RTL930X_L2_LRN_PORT_CONSTRT_CTRL	(0x90A4)
 #define RTL930X_L2_PORT_AGE_CTRL		(0x8FE0)
@@ -60,15 +63,20 @@
 #define RTL930X_L2_PORT_NEW_SA_FWD		(0x8FF4)
 #define RTL930X_L2_PORT_SALRN(p)		(0x8FEC + (((p >> 4) << 2)))
 #define RTL930X_L2_PORT_STATIC_MV_ACT		(0x9010)
+#define RTL930X_L2_PORT_STATIC_MV_LRN		(0x901C)
 #define RTL930X_L2_PORT_UC_LM_ACT(p)		(0x906c + (((p) / 10) << 2))
 #define RTL930X_L2_TBL_FLUSH_CTRL		(0x9404)
+#define RTL930X_L2_TRK_STATIC_MV_ACT		(0x9020)
+#define RTL930X_L2_TRK_STATIC_MV_LRN		(0x903C)
 #define RTL930X_L2_UNKN_UC_FLD_PMSK		(0x9064)
 #define RTL930X_MC_PMASK_FRONT_PORTS		(GENMASK(RTL930X_CPU_PORT - 1, 0))
 
 #define RTL931X_L2_AGE_CTRL			(0xC804)
 #define RTL931X_L2_BC_FLD_PMSK			(0xC8FC)
 #define RTL931X_L2_CTRL				(0xC800)
+#define RTL931X_L2_CTRL_L2_STT_MV_REF		BIT(13)
 #define RTL931X_L2_GLB_STT_PORT_MV_ACT		(0xc8cc)
+#define RTL931X_L2_GLB_STT_PORT_MV_LRN		(0xC8D0)
 #define RTL931X_L2_LRN_CONSTRT_CTRL		(0xC964)
 #define RTL931X_L2_LRN_PORT_CONSTRT_CTRL	(0xC96C)
 #define RTL931X_L2_PORT_AGE_CTRL		(0xc808)
@@ -76,8 +84,11 @@
 #define RTL931X_L2_PORT_NEW_SALRN(p)		(0xC820 + (((p >> 4) << 2)))
 #define RTL931X_L2_PORT_NEW_SA_FWD		(0xC830)
 #define RTL931X_L2_PORT_STATIC_MV_ACT		(0xc868)
+#define RTL931X_L2_PORT_STATIC_MV_LRN		(0xC880)
 #define RTL931X_L2_PORT_UC_LM_ACT(p)		(0xc904 + (((p) / 10) << 2))
 #define RTL931X_L2_TBL_FLUSH_CTRL		(0xCD9C)
+#define RTL931X_L2_TRK_STATIC_MV_ACT		(0xC888)
+#define RTL931X_L2_TRK_STATIC_MV_LRN		(0xC8BC)
 #define RTL931X_L2_UNKN_UC_FLD_PMSK		(0xC8F4)
 #define RTL931X_MC_PMASK_FRONT_PORTS		(GENMASK_ULL(RTL931X_CPU_PORT - 1, 0))
 
@@ -647,8 +658,8 @@ static int otto_l2_838x_fast_age(struct otto_dsa_priv *priv, int port, int vid)
 
 static int otto_l2_838x_set_ageing_time(struct otto_dsa_priv *priv, unsigned long msec)
 {
-	u32 val, aging;
-	int t, err;
+	u32 val, aging, t;
+	int err;
 
 	err = regmap_read(priv->map, priv->l2->ctrl_1, &val);
 	if (err)
@@ -657,11 +668,10 @@ static int otto_l2_838x_set_ageing_time(struct otto_dsa_priv *priv, unsigned lon
 
 	t &= 0x7FFFFF;
 	t = t * 128 / 625; /* Aging time in seconds. 0: L2 aging disabled */
-	pr_debug("L2 AGING time: %d sec\n", t);
+	pr_debug("L2 AGING time: %u sec\n", t);
 
-	t = (msec * 625 + 127000) / 128000;
-	t = t > 0x7FFFFF ? 0x7FFFFF : t;
-	err = regmap_write_bits(priv->map, priv->l2->ctrl_1, 0x7FFFFF | t, t);
+	t = min_t(u64, div_u64((u64)msec * 625 + 127000, 128000), 0x7FFFFF);
+	err = regmap_write_bits(priv->map, priv->l2->ctrl_1, 0x7FFFFF, t);
 	if (err)
 		return err;
 	if (!regmap_read(priv->map, priv->l2->port_aging_out, &aging))
@@ -746,7 +756,7 @@ static void otto_l2_839x_fill_entry(u32 r[], struct otto_l2_entry *e)
 			if (e->next_hop) {
 				pr_debug("Found next hop entry, need to read data\n");
 				e->nh_vlan_target = !!(r[2] & BIT(15));
-				e->nh_route_id = (r[2] >> 4) & 0x1ff;
+				e->nh_route_id = (r[2] >> 4) & 0x7ff;
 				e->vid = e->rvid;
 			}
 			e->age = (r[2] >> 21) & 0x7;
@@ -762,7 +772,7 @@ static void otto_l2_839x_fill_entry(u32 r[], struct otto_l2_entry *e)
 			e->vid = e->rvid;
 		}
 	} else { /* IPv4 and IPv6 multicast */
-		e->vid = e->rvid = (r[0] << 20) & 0xfff;
+		e->vid = e->rvid = (r[0] >> 20) & 0xfff;
 		e->mc_gip = r[1];
 		e->mc_portmask_index = (r[2] >> 6) & 0xfff;
 	}
@@ -967,8 +977,8 @@ static int otto_l2_839x_fast_age(struct otto_dsa_priv *priv, int port, int vid)
 
 static int otto_l2_839x_set_ageing_time(struct otto_dsa_priv *priv, unsigned long msec)
 {
-	u32 val, aging;
-	int t, err;
+	u32 val, aging, t;
+	int err;
 
 	err = regmap_read(priv->map, priv->l2->ctrl_1, &val);
 	if (err)
@@ -977,11 +987,10 @@ static int otto_l2_839x_set_ageing_time(struct otto_dsa_priv *priv, unsigned lon
 
 	t &= 0x1FFFFF;
 	t = t * 3 / 5; /* Aging time in seconds. 0: L2 aging disabled */
-	pr_debug("L2 AGING time: %d sec\n", t);
+	pr_debug("L2 AGING time: %u sec\n", t);
 
-	t = (msec * 5 + 2000) / 3000;
-	t = t > 0x1FFFFF ? 0x1FFFFF : t;
-	err = regmap_write_bits(priv->map, priv->l2->ctrl_1, 0x1FFFFF | t, t);
+	t = min_t(u64, div_u64((u64)msec * 5 + 2000, 3000), 0x1FFFFF);
+	err = regmap_write_bits(priv->map, priv->l2->ctrl_1, 0x1FFFFF, t);
 	if (err)
 		return err;
 	if (!regmap_read(priv->map, priv->l2->port_aging_out, &aging))
@@ -997,8 +1006,11 @@ static int otto_l2_930x_port_new_salrn(int p)
 
 static void otto_l2_930x_learning_setup(struct otto_dsa_priv *priv)
 {
-	/* Look up the CAM as well, which takes the entries of a full hash bucket */
-	regmap_set_bits(priv->map, RTL930X_L2_CTRL, RTL930X_L2_CTRL_LUTCAM_EN);
+	/* Look up the CAM as well, which takes the entries of a full hash bucket.
+	 * Use per-port and per-trunk static move actions instead of the global one.
+	 */
+	regmap_set_bits(priv->map, RTL930X_L2_CTRL,
+			RTL930X_L2_CTRL_LUTCAM_EN | RTL930X_L2_CTRL_L2_STT_MV_REF);
 
 	/* Portmask for flooding broadcast traffic (CPU included) */
 	regmap_write(priv->map, RTL930X_L2_BC_FLD_PMSK, RTL930X_MC_PMASK_ALL_PORTS);
@@ -1007,9 +1019,15 @@ static void otto_l2_930x_learning_setup(struct otto_dsa_priv *priv)
 	regmap_write(priv->map, RTL930X_L2_UNKN_UC_FLD_PMSK,
 		     RTL930X_MC_PMASK_FRONT_PORTS);
 
-	/* Let the bridge decide whether a static FDB entry may move. */
+	/* Per-port actions handle bridged static FDB moves; keep global action forwarding. */
 	regmap_write_bits(priv->map, RTL930X_L2_GLB_STT_PORT_MV_ACT,
-			  GENMASK(2, 0), OTTO_L2_ACTION_TRAP2CPU);
+			  GENMASK(2, 0), OTTO_L2_ACTION_FORWARD);
+
+	/* Disable hardware auto-learning on static port moves (matches SDK default). */
+	regmap_write(priv->map, RTL930X_L2_GLB_STT_PORT_MV_LRN, 0);
+	regmap_write(priv->map, RTL930X_L2_PORT_STATIC_MV_LRN, 0);
+	regmap_write(priv->map, RTL930X_L2_TRK_STATIC_MV_LRN, 0);
+	regmap_write(priv->map, RTL930X_L2_TRK_STATIC_MV_LRN + 4, 0);
 
 	/* Limit learning to maximum: 32k entries, after that just flood (bits 0-1) */
 	regmap_write(priv->map, RTL930X_L2_LRN_CONSTRT_CTRL, (0x7fff << 2) | 0);
@@ -1650,6 +1668,9 @@ static void otto_l2_931x_write_entry_using_hash(struct otto_dsa_priv *priv,
 
 static void otto_l2_931x_learning_setup(struct otto_dsa_priv *priv)
 {
+	/* Use per-port and per-trunk static move actions instead of the global one. */
+	regmap_set_bits(priv->map, RTL931X_L2_CTRL, RTL931X_L2_CTRL_L2_STT_MV_REF);
+
 	/* Portmask for flooding broadcast traffic (CPU included) */
 	regmap_write(priv->map, RTL931X_L2_BC_FLD_PMSK,
 		     upper_32_bits(RTL931X_MC_PMASK_ALL_PORTS));
@@ -1662,9 +1683,16 @@ static void otto_l2_931x_learning_setup(struct otto_dsa_priv *priv)
 	regmap_write(priv->map, RTL931X_L2_UNKN_UC_FLD_PMSK + 4,
 		     lower_32_bits(RTL931X_MC_PMASK_FRONT_PORTS));
 
-	/* Let the bridge decide whether a static FDB entry may move. */
+	/* Per-port actions handle bridged static FDB moves; keep global action forwarding. */
 	regmap_write_bits(priv->map, RTL931X_L2_GLB_STT_PORT_MV_ACT,
-			  GENMASK(2, 0), OTTO_L2_ACTION_TRAP2CPU);
+			  GENMASK(2, 0), OTTO_L2_ACTION_FORWARD);
+
+	/* Disable hardware auto-learning on static port moves (matches SDK default). */
+	regmap_write(priv->map, RTL931X_L2_GLB_STT_PORT_MV_LRN, 0);
+	regmap_write(priv->map, RTL931X_L2_PORT_STATIC_MV_LRN, 0);
+	regmap_write(priv->map, RTL931X_L2_PORT_STATIC_MV_LRN + 4, 0);
+	for (int i = 0; i < 4; i++)
+		regmap_write(priv->map, RTL931X_L2_TRK_STATIC_MV_LRN + i * 4, 0);
 
 	/* Limit learning to maximum: 64k entries, after that just flood (bits 0-2) */
 	regmap_write(priv->map, RTL931X_L2_LRN_CONSTRT_CTRL, (0xffff << 3) | OTTO_L2_ACTION_FORWARD);
@@ -1871,6 +1899,7 @@ const struct otto_l2_cfg otto_l2_930x_cfg = {
 	.port_mv_act = RTL930X_L2_PORT_MV_ACT,
 	.port_new_sa_fwd = RTL930X_L2_PORT_NEW_SA_FWD,
 	.port_static_mv_act = RTL930X_L2_PORT_STATIC_MV_ACT,
+	.trk_static_mv_act = RTL930X_L2_TRK_STATIC_MV_ACT,
 	.uc_tbl = RTL9300_TBL_L2_UC,
 
 	.enable_bcast_flood = otto_l2_930x_enable_bcast_flood,
@@ -1900,6 +1929,7 @@ const struct otto_l2_cfg otto_l2_931x_cfg = {
 	.port_mv_act = RTL931X_L2_PORT_MV_ACT,
 	.port_new_sa_fwd = RTL931X_L2_PORT_NEW_SA_FWD,
 	.port_static_mv_act = RTL931X_L2_PORT_STATIC_MV_ACT,
+	.trk_static_mv_act = RTL931X_L2_TRK_STATIC_MV_ACT,
 	.uc_tbl = RTL9310_TBL_L2_UC,
 
 	.enable_bcast_flood = otto_l2_931x_enable_bcast_flood,

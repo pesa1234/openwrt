@@ -1,30 +1,32 @@
-From e09f667f723f8484c3e96a65c7d97c40fbd91d6e Mon Sep 17 00:00:00 2001
+From 0f5b95eb501a6928f3f84fd240615e513b0c5af5 Mon Sep 17 00:00:00 2001
 From: Robert Marko <robimarko@gmail.com>
 Date: Tue, 1 Dec 2026 15:53:51 +0100
-Subject: [PATCH 133/135] pmdomain: qcom: add IPQ6018 APSS CPRv4 support
+Subject: [PATCH] pmdomain: qcom: add IPQ6018 APSS CPRv4 support
 
 Add IPQ6018 fuse, voltage, and ring oscillator parameters to the CPRv4
 driver. Select CPR corners by the CPU speed bin and apply the voltage
 adjustments specified for fuse revisions 1 and 2.
 
-Several IPQ6018 CPU OPPs share a CPR level. Use the highest frequency
-for each level when calculating the CPR corners. Follow the vendor
-memory access override when entering and leaving the highest level.
+Several IPQ6018 CPU OPPs share a CPR level. Follow the vendor
+memory access override sequence when entering or leaving the highest
+level, including when restoring a corner after a failed transition.
 
+Use the vendor characterization frequencies and corner voltage floors for
+interpolation and limit the lowest corner to 600 mV, which is supported by
+the MP5496 S2 regulator. Use ring oscillator 7 on fusing revision 1 and
+read the CPR mode from TCSR.
+
+Co-developed-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: Robert Marko <robimarko@gmail.com>
 ---
- drivers/pmdomain/qcom/Kconfig |   5 +-
- drivers/pmdomain/qcom/cpr4.c  | 171 ++++++++++++++++++++++++++++++++--
- 2 files changed, 168 insertions(+), 8 deletions(-)
+ drivers/pmdomain/qcom/Kconfig |   4 +-
+ drivers/pmdomain/qcom/cpr4.c  | 195 +++++++++++++++++++++++++++++++++-
+ 2 files changed, 194 insertions(+), 5 deletions(-)
 
 --- a/drivers/pmdomain/qcom/Kconfig
 +++ b/drivers/pmdomain/qcom/Kconfig
-@@ -26,12 +26,13 @@ config QCOM_CPR4
- 	depends on NVMEM
- 	depends on REGULATOR
- 	depends on QCOM_SMEM
-+	select MFD_SYSCON
- 	select REGMAP
+@@ -31,8 +31,8 @@ config QCOM_CPR4
  	select PM_OPP
  	select PM_GENERIC_DOMAINS
  	help
@@ -37,15 +39,16 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
  	  as power domain performance states for CPU frequency scaling.
 --- a/drivers/pmdomain/qcom/cpr4.c
 +++ b/drivers/pmdomain/qcom/cpr4.c
-@@ -14,6 +14,7 @@
- #include <linux/interrupt.h>
- #include <linux/io.h>
- #include <linux/kernel.h>
-+#include <linux/mfd/syscon.h>
- #include <linux/module.h>
- #include <linux/nvmem-consumer.h>
- #include <linux/of_device.h>
-@@ -94,6 +95,9 @@ struct corner_data {
+@@ -48,6 +48,8 @@ struct fuse_corner_data {
+ 	int max_uV;
+ 	int min_uV;
+ 	int range_uV;
++	/* ring oscillator to use instead of the fused one, 0 for the fused one */
++	u8 ring_osc_idx;
+ 	/* fuse volt: closed/open loop */
+ 	int volt_cloop_adjust;
+ 	int volt_oloop_adjust;
+@@ -110,6 +112,9 @@ struct corner_data {
  #define IPQ8074_APM_DELAY			0x2ac
  #define IPQ8074_APM_STATUS			0x2b0
  #define IPQ8074_APM_STATUS_MASK			GENMASK(4, 0)
@@ -55,29 +58,36 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
  
  /* CPR register offsets shared with earlier controller revisions */
  #define CPR4_REG_CPR_CTL			0x4
-@@ -242,8 +246,10 @@ struct cpr_drv;
+@@ -247,11 +252,14 @@ struct cpr_thread;
   * @cpr_max_voltage:       Safety: Absolute maximum voltage (uV) on this CPR
   * @threads:               Array containing "CPR Thread" specific parameters
+  * @corner_min_uV:         Per-corner floor voltage (uV), optional
++ * @corner_freq:           Per-corner frequency (Hz) the corner is computed for,
++ *                         optional; a variant may run the level at a lower rate
+  * @reduce_to_corner_uV:   Lower each corner's ceiling to its open-loop voltage
   * @get_supported_hw:      Select supported OPPs for this SoC
-+ * @init_fuse_data:         Apply SoC fuse revision adjustments
+  * @init_fuse_data:         Apply SoC fuse revision adjustments
   * @apm_init:              Initialize the SoC array power mux
   * @apm_switch:            Switch the array power mux voltage source
 + * @mem_acc:               APSS memory access override for the top corner
+  * @cpr_mode_shift:        Position of the controller's field in qcom,cpr-mode
   */
  struct cpr_desc {
- 	unsigned int		num_threads;
-@@ -267,8 +273,10 @@ struct cpr_desc {
+@@ -273,11 +281,13 @@ struct cpr_desc {
  	const struct cpr_thread_desc **threads;
  	const u32 *corner_max_uV;
+ 	const u32 *corner_min_uV;
++	const u64 *corner_freq;
+ 	bool reduce_to_corner_uV;
  	int (*get_supported_hw)(struct cpr_drv *drv);
-+	int (*init_fuse_data)(struct cpr_drv *drv);
+ 	int (*init_fuse_data)(struct cpr_thread *thread);
  	int (*apm_init)(struct cpr_drv *drv);
  	int (*apm_switch)(struct cpr_drv *drv, bool to_apcc);
 +	bool mem_acc;
+ 	u8 cpr_mode_shift;
  };
  
- struct cpr_thread {
-@@ -297,6 +305,7 @@ struct cpr_drv {
+@@ -306,6 +316,7 @@ struct cpr_drv {
  	struct mutex		lock;
  	struct regulator	*vreg;
  	struct regmap		*apm;
@@ -85,35 +95,27 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
  	u32			gcnt;
  	u32			supported_hw;
  	u32			last_uV;
-@@ -518,7 +527,7 @@ static unsigned int cpr_get_fuse_corner(
- static u64 cpr_get_opp_hz_for_req(struct dev_pm_opp *ref,
- 				     struct device *cpu_dev, u32 supported_hw)
+@@ -326,16 +337,18 @@ struct cpr_drv {
+ static int cpr_populate_ring_osc_idx(struct device *dev,
+ 			      struct fuse_corner *fuse_corner,
+ 			      const struct cpr_fuse *cpr_fuse,
++			      const struct fuse_corner_data *fdata,
+ 			      int num_fuse_corners)
  {
--	u64 rate = 0;
-+	u64 rate = 0, opp_rate;
- 	u32 opp_hw;
- 	struct device_node *ref_np;
- 	struct device_node *desc_np;
-@@ -540,15 +549,13 @@ static u64 cpr_get_opp_hz_for_req(struct
+ 	struct fuse_corner *end = fuse_corner + num_fuse_corners;
+ 	u32 data;
+ 	int ret;
  
- 		child_req_np = of_parse_phandle(child_np, "required-opps", 0);
- 
--		if (child_req_np == ref_np) {
--			of_property_read_u64(child_np, "opp-hz", &rate);
--			goto out;
--		}
-+		if (child_req_np == ref_np &&
-+		    !of_property_read_u64(child_np, "opp-hz", &opp_rate))
-+			rate = max(rate, opp_rate);
- 		of_node_put(child_req_np);
- 		child_req_np = NULL;
- 	}
- 
--out:
- 	of_node_put(child_req_np);
- 	of_node_put(child_np);
- 	of_node_put(ref_np);
-@@ -1262,6 +1269,19 @@ static int cpr_configure(struct cpr_thre
+-	for (; fuse_corner < end; fuse_corner++, cpr_fuse++) {
++	for (; fuse_corner < end; fuse_corner++, cpr_fuse++, fdata++) {
+ 		ret = nvmem_cell_read_variable_le_u32(dev, cpr_fuse->ring_osc, &data);
+ 		if (ret)
+ 			return ret;
++		data = fdata->ring_osc_idx ?: data;
+ 		if (data >= CPR4_RO_COUNT)
+ 			return -EINVAL;
+ 		fuse_corner->ring_osc_idx = data;
+@@ -1188,10 +1201,40 @@ static int cpr_configure(struct cpr_thre
  	return 0;
  }
  
@@ -130,34 +132,49 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +			    top_corner ? 0x1 : 0);
 +}
 +
- static int cpr_set_performance_state(struct generic_pm_domain *domain,
- 				     unsigned int state)
+ static int cpr_apply_corner(struct cpr_thread *thread, struct corner *corner)
  {
-@@ -1289,6 +1309,11 @@ static int cpr_set_performance_state(str
- 		ret = -EINVAL;
- 		goto unlock;
- 	}
-+	if (drv->mem_acc && state == IPQ6018_CPR_TOP_CORNER) {
++	struct cpr_drv *drv = thread->drv;
++	bool top = corner - thread->corners + 1 == IPQ6018_CPR_TOP_CORNER;
++	int ret;
++
++	if (drv->mem_acc && top) {
 +		ret = ipq6018_mem_acc_set(drv, true);
 +		if (ret)
-+			goto unlock;
++			return ret;
 +	}
++
+ 	cpr_corner_restore(thread, corner);
+-	return cpr_commit_state(thread, false);
++	ret = cpr_commit_state(thread, false);
++	if (ret)
++		return ret;
++
++	if (drv->mem_acc && !top)
++		return ipq6018_mem_acc_set(drv, false);
++
++	return 0;
+ }
  
- 	cpr_ctl_disable(thread);
+ static int cpr_set_performance_state(struct generic_pm_domain *domain,
+@@ -1454,6 +1497,8 @@ static int cpr4_corner_init(struct cpr_t
+ 			dev_pm_opp_put(opp);
+ 			break;
+ 		}
++		if (desc->corner_freq)
++			freq = desc->corner_freq[level - 1];
  
-@@ -1299,6 +1324,11 @@ static int cpr_set_performance_state(str
- 	ret = cpr_commit_state(thread);
+ 		cdata[level - 1].fuse_corner = fnum;
+ 		cdata[level - 1].freq = freq;
+@@ -1929,6 +1974,7 @@ static int cpr_thread_init(struct cpr_dr
+ 
+ 	ret = cpr_populate_ring_osc_idx(thread->drv->dev, thread->fuse_corners,
+ 					thread->cpr_fuses,
++					thread->fuse_data,
+ 					tdesc->num_fuse_corners);
  	if (ret)
- 		goto unlock;
-+	if (drv->mem_acc && state != IPQ6018_CPR_TOP_CORNER) {
-+		ret = ipq6018_mem_acc_set(drv, false);
-+		if (ret)
-+			goto unlock;
-+	}
- 
- 	cpr_ctl_enable(thread);
- unlock:
-@@ -2074,6 +2104,35 @@ static int ipq8074_cpr_get_supported_hw(
+ 		return ret;
+@@ -2033,6 +2079,35 @@ static int ipq8074_cpr_get_supported_hw(
  	return 0;
  }
  
@@ -190,22 +207,10 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +	return 0;
 +}
 +
- static int cpr_probe(struct platform_device *pdev)
- {
- 	struct device *dev = &pdev->dev;
-@@ -2101,6 +2160,11 @@ static int cpr_probe(struct platform_dev
- 		if (ret)
- 			return ret;
- 	}
-+	if (desc->init_fuse_data) {
-+		ret = desc->init_fuse_data(drv);
-+		if (ret)
-+			return ret;
-+	}
- 
- 	drv->threads = devm_kcalloc(dev, desc->num_threads,
- 				    sizeof(*drv->threads), GFP_KERNEL);
-@@ -2161,6 +2225,12 @@ static int cpr_probe(struct platform_dev
+ /**
+  * cpr_read_mode() - Read the CPR mode the boot firmware chose
+  * @drv: Main driver structure
+@@ -2171,6 +2246,12 @@ static int cpr_probe(struct platform_dev
  				return ret;
  		}
  	}
@@ -218,7 +223,16 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
  
  	/* The APSS PMIC uses the fixed CPR step from the descriptor. */
  	if (desc->vreg_step_fixed)
-@@ -2270,7 +2340,96 @@ static const struct cpr_desc ipq8074_cpr
+@@ -2284,7 +2365,7 @@ static const u32 ipq8074_corner_min_uV[]
+ 	592000, 648000, 712000, 744000, 784000, 848000,
+ };
+ 
+-/* Map IPQ8074 APSS levels 1 through 6 to fuse corners. */
++/* IPQ8074 and IPQ6018 use the same mapping for APSS levels 1 through 6. */
+ static const u8 ipq_apss_fuse_corner_map[] = { 0, 1, 1, 2, 2, 3 };
+ 
+ static const struct cpr_thread_desc ipq8074_thread = {
+@@ -2373,7 +2454,115 @@ static const struct cpr_desc ipq8074_cpr
  	.threads = (const struct cpr_thread_desc *[]) { &ipq8074_thread },
  };
  
@@ -230,19 +244,21 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +	},
 +};
 +
-+static struct fuse_corner_data ipq6018_fuse_corners[] = {
++static const struct fuse_corner_data ipq6018_fuse_corners[] = {
 +	{ .ref_uV = 725000, .min_uV = 600000, .max_uV = 725000,
-+	  .range_uV = 40000, .quot_scale = 1 },
++	  .quot_scale = 1, .max_freq = 864000000 },
 +	{ .ref_uV = 862500, .min_uV = 650000, .max_uV = 862500,
-+	  .range_uV = 40000, .quot_scale = 1, .quot_offset_scale = 5 },
++	  .quot_scale = 1, .quot_offset_scale = 5, .max_freq = 1320000000 },
 +	{ .ref_uV = 987500, .min_uV = 712500, .max_uV = 987500,
-+	  .range_uV = 40000, .quot_scale = 1, .quot_offset_scale = 5 },
++	  .quot_scale = 1, .quot_offset_scale = 5, .max_freq = 1608000000 },
 +	{ .ref_uV = 1062500, .min_uV = 850000, .max_uV = 1062500,
-+	  .range_uV = 40000, .quot_scale = 1, .quot_offset_scale = 5 },
++	  .quot_scale = 1, .quot_offset_scale = 5, .max_freq = 1800000000 },
 +};
 +
-+static int ipq6018_cpr_init_fuse_data(struct cpr_drv *drv)
++static int ipq6018_cpr_init_fuse_data(struct cpr_thread *thread)
 +{
++	struct cpr_drv *drv = thread->drv;
++	unsigned int i;
 +	u32 revision;
 +	int ret;
 +
@@ -251,15 +267,15 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +	if (ret)
 +		return ret;
 +
-+	ipq6018_fuse_corners[0].volt_cloop_adjust = 0;
-+	ipq6018_fuse_corners[2].volt_oloop_adjust = 0;
-+	ipq6018_fuse_corners[2].volt_cloop_adjust = 0;
-+	ipq6018_fuse_corners[3].volt_cloop_adjust = 0;
++	/* Fusing revision 1 parts are measured on ring oscillator 7. */
++	for (i = 0; i < thread->desc->num_fuse_corners; i++)
++		thread->fuse_data[i].ring_osc_idx = revision == 1 ? 7 : 0;
++
 +	if (revision == 1 || revision == 2) {
-+		ipq6018_fuse_corners[0].volt_cloop_adjust = 13000;
-+		ipq6018_fuse_corners[2].volt_oloop_adjust = 15000;
-+		ipq6018_fuse_corners[2].volt_cloop_adjust = 13000;
-+		ipq6018_fuse_corners[3].volt_cloop_adjust = 13000;
++		thread->fuse_data[0].volt_cloop_adjust = 13000;
++		thread->fuse_data[2].volt_oloop_adjust = 15000;
++		thread->fuse_data[2].volt_cloop_adjust = 13000;
++		thread->fuse_data[3].volt_cloop_adjust = 13000;
 +	}
 +
 +	return 0;
@@ -267,6 +283,20 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +
 +static const u32 ipq6018_corner_max_uV[] = {
 +	725000, 787500, 862500, 925000, 987500, 1062500,
++};
++
++/* The lowest corner is limited to 600 mV by its fuse corner. */
++static const u32 ipq6018_corner_min_uV[] = {
++	587500, 650000, 712500, 750000, 787500, 850000,
++};
++
++/*
++ * Each corner is computed for one frequency, also where a variant runs it
++ * lower: 1.2 GHz on IPQ6000 uses the 1.32 GHz corner, 1.512 GHz the
++ * 1.608 GHz one.
++ */
++static const u64 ipq6018_corner_freq[] = {
++	864000000, 1056000000, 1320000000, 1440000000, 1608000000, 1800000000,
 +};
 +
 +static const struct cpr_thread_desc ipq6018_thread = {
@@ -282,6 +312,8 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +	.step_quot_init_max = 15,
 +	.num_fuse_corners = ARRAY_SIZE(ipq6018_fuse_corners),
 +	.fuse_corner_data = ipq6018_fuse_corners,
++	.num_corner_levels = ARRAY_SIZE(ipq_apss_fuse_corner_map),
++	.fuse_corner_map = ipq_apss_fuse_corner_map,
 +};
 +
 +static const struct cpr_desc ipq6018_cpr_desc = {
@@ -296,17 +328,18 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +	.count_repeat = 1,
 +	.gcnt_us = 1,
 +	.vreg_step_fixed = 12500,
-+	.vreg_step_up_limit = 1,
-+	.vreg_step_down_limit = 1,
 +	.apm_threshold = 850000,
 +	.cpr_base_voltage = 600000,
 +	.cpr_max_voltage = 1062500,
 +	.corner_max_uV = ipq6018_corner_max_uV,
++	.corner_min_uV = ipq6018_corner_min_uV,
++	.corner_freq = ipq6018_corner_freq,
 +	.get_supported_hw = ipq6018_cpr_get_supported_hw,
 +	.init_fuse_data = ipq6018_cpr_init_fuse_data,
 +	.apm_init = ipq8074_apm_init,
 +	.apm_switch = ipq8074_apm_switch,
 +	.mem_acc = true,
++	.cpr_mode_shift = 8,
 +	.threads = (const struct cpr_thread_desc *[]) { &ipq6018_thread },
 +};
 +

@@ -1,21 +1,24 @@
-From 0efda2df49173d991419557f2af094a48835c4bb Mon Sep 17 00:00:00 2001
+From 7b02ad80448d81b0d57065de0923109211a34385 Mon Sep 17 00:00:00 2001
 From: Robert Marko <robimarko@gmail.com>
 Date: Mon, 30 Nov 2026 13:04:45 +0100
-Subject: [PATCH 120/126] dt-bindings: power: document Qualcomm CPRv4
+Subject: [PATCH] dt-bindings: power: document Qualcomm CPRv4
 
 Document the Qualcomm CPRv4 voltage controller and APSS power domain.
-Describe the fuse cells and APCS array power mux control used on IPQ8074.
-The binding can be extended for other SoCs using CPRv4.
+Describe the IPQ8074 calibration fuses, including the speed bin and fusing
+revision, and the APCS array power mux control. Describe the optional TCSR
+register that reports the firmware-selected CPR mode.
 
+Co-developed-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: Robert Marko <robimarko@gmail.com>
 ---
- .../bindings/power/avs/qcom,cpr4.yaml         | 127 ++++++++++++++++++
- 1 file changed, 127 insertions(+)
+ .../bindings/power/avs/qcom,cpr4.yaml         | 148 ++++++++++++++++++
+ 1 file changed, 148 insertions(+)
  create mode 100644 Documentation/devicetree/bindings/power/avs/qcom,cpr4.yaml
 
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/power/avs/qcom,cpr4.yaml
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,148 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -39,20 +42,16 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +  reg:
 +    maxItems: 1
 +
-+  interrupts:
++  clocks:
 +    maxItems: 1
 +
-+  clocks:
++  interrupts:
 +    maxItems: 1
 +
 +  vdd-supply: true
 +
-+  qcom,apm-ctrl:
-+    $ref: /schemas/types.yaml#/definitions/phandle
-+    description: APCS global block containing the APSS array power mux
-+
 +  '#power-domain-cells':
-+    const: 1
++    const: 0
 +
 +  operating-points-v2: true
 +
@@ -73,6 +72,8 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +      - description: Fuse corner 4 initial voltage
 +      - description: Fuse corner 4 target quotient
 +      - description: Fuse corner 4 quotient offset
++      - description: CPU speed bin
++      - description: CPR fusing revision
 +
 +  nvmem-cell-names:
 +    items:
@@ -91,18 +92,37 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +      - const: cpr0_init_voltage4
 +      - const: cpr0_quotient4
 +      - const: cpr0_quotient_offset4
++      - const: speedbin
++      - const: fusing-revision
++
++  qcom,apm-ctrl:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: APCS global block containing the APSS array power mux
++
++  qcom,cpr-mode:
++    $ref: /schemas/types.yaml#/definitions/phandle-array
++    items:
++      - items:
++          - description: phandle to the TCSR block
++          - description: offset of the register with the CPR mode
++    description:
++      Register in which the boot firmware leaves the CPR mode of each
++      controller. The APSS mode is stored in bits 9:8. Mode 1
++      disables CPR (reference voltages, open loop), mode 2
++      selects open loop on the fused voltages, 3 closed loop; 0 leaves the
++      choice to the operating system.
 +
 +required:
 +  - compatible
 +  - reg
-+  - interrupts
 +  - clocks
++  - interrupts
 +  - vdd-supply
-+  - qcom,apm-ctrl
 +  - '#power-domain-cells'
 +  - operating-points-v2
 +  - nvmem-cells
 +  - nvmem-cell-names
++  - qcom,apm-ctrl
 +
 +additionalProperties: false
 +
@@ -113,11 +133,10 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +    power-controller@b018000 {
 +        compatible = "qcom,ipq8074-cpr4";
 +        reg = <0x0b018000 0x4000>;
-+        interrupts = <GIC_SPI 15 IRQ_TYPE_EDGE_RISING>;
 +        clocks = <&xo>;
++        interrupts = <GIC_SPI 15 IRQ_TYPE_EDGE_RISING>;
 +        vdd-supply = <&s3>;
-+        qcom,apm-ctrl = <&apcs_glb>;
-+        #power-domain-cells = <1>;
++        #power-domain-cells = <0>;
 +        operating-points-v2 = <&cpr_opp_table>;
 +        nvmem-cells = <&cpr_efuse_ro_sel0>,
 +                      <&cpr_efuse_init_voltage0>,
@@ -133,7 +152,9 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +                      <&cpr_efuse_ro_sel3>,
 +                      <&cpr_efuse_init_voltage3>,
 +                      <&cpr_efuse_quot3>,
-+                      <&cpr_efuse_quot3_offset>;
++                      <&cpr_efuse_quot3_offset>,
++                      <&cpr_efuse_speedbin>,
++                      <&cpr_efuse_revision>;
 +        nvmem-cell-names = "cpr0_ring_osc1", "cpr0_init_voltage1",
 +                           "cpr0_quotient1", "cpr0_ring_osc2",
 +                           "cpr0_init_voltage2", "cpr0_quotient2",
@@ -141,5 +162,8 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +                           "cpr0_init_voltage3", "cpr0_quotient3",
 +                           "cpr0_quotient_offset3", "cpr0_ring_osc4",
 +                           "cpr0_init_voltage4", "cpr0_quotient4",
-+                           "cpr0_quotient_offset4";
++                           "cpr0_quotient_offset4", "speedbin",
++                           "fusing-revision";
++        qcom,apm-ctrl = <&apcs_glb>;
++        qcom,cpr-mode = <&tcsr 0x6008>;
 +    };

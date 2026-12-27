@@ -15,7 +15,7 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 
 --- a/arch/arm64/boot/dts/qcom/ipq8074.dtsi
 +++ b/arch/arm64/boot/dts/qcom/ipq8074.dtsi
-@@ -257,6 +257,31 @@
+@@ -251,6 +251,31 @@
  		};
  	};
  
@@ -47,7 +47,7 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
  	soc: soc@0 {
  		#address-cells = <1>;
  		#size-cells = <1>;
-@@ -1274,6 +1299,44 @@
+@@ -1277,6 +1302,44 @@
  				ranges;
  			};
  		};

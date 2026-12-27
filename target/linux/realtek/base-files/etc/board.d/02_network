@@ -29,6 +29,7 @@ realtek_setup_interfaces()
 	eltex,rg-5520)
 		ucidef_set_interface_lan "$lan_list"
 		;;
+	bananapi,bpi-rt2|\
 	buffalo,wsr-1500ax2s)
 		ucidef_set_interfaces_lan_wan "$lan_list" "wan"
 		;;
@@ -199,6 +200,12 @@ realtek_setup_macs()
 			[ -n "$lan_mac" ] && ucidef_set_network_device_mac $port $lan_mac
 		done
 		;;
+	bananapi,bpi-rt2)
+		# Stock FW uses Realtek OUI
+		# It's unclear if factory MAC even exist
+		lan_mac=$(macaddr_random)
+		eth0_mac=$lan_mac
+		;;
 	buffalo,wsr-1500ax2s)
 		lan_mac=$(realtek_get_mac_xml /tmp/ubi_Config/config_hs.xml \
 			ELAN_MAC_ADDR)
@@ -226,6 +233,7 @@ realtek_setup_macs()
 	hpe,1920-48g|\
 	hpe,1920-48g-poe|\
 	mokerlink,2g080gm|\
+	piolink,tifront-cs2310gx|\
 	plasmacloud,esx28|\
 	plasmacloud,mcx3|\
 	plasmacloud,psx8|\
@@ -248,6 +256,7 @@ realtek_setup_macs()
 	edgecore,ecs2100-52t|\
 	edgecore,ecs4100-12ph|\
 	linksys,lgs310c|\
+	linksys,lgs310mpc-v2|\
 	linksys,lgs328c|\
 	linksys,lgs328mpc-v2|\
 	linksys,lgs352c|\
@@ -261,6 +270,7 @@ realtek_setup_macs()
 	tplink,festa-fs308g-v1|\
 	tplink,sg2008p-v1|\
 	tplink,sg2008p-v3|\
+	tplink,sg2210mp-v1|\
 	tplink,sg2210p-v3|\
 	tplink,sg2452p-v4|\
 	tplink,t1600g-28ts-v3|\

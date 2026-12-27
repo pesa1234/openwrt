@@ -1,23 +1,29 @@
-From 9895a65835f6483540e3d404413ccb0f843c3da1 Mon Sep 17 00:00:00 2001
+From 831a1dffeea2b9540fc46c692ad97ef227dde151 Mon Sep 17 00:00:00 2001
 From: Robert Marko <robimarko@gmail.com>
 Date: Mon, 30 Nov 2026 17:49:17 +0100
-Subject: [PATCH 125/126] arm64: dts: qcom: ipq8074: add APSS CPRv4 and OPPs
+Subject: [PATCH] arm64: dts: qcom: ipq8074: add APSS CPRv4 and OPPs
 
-Describe the IPQ8074 APSS CPRv4 controller, its calibration fuses and
-voltage corner OPPs. Supply the controller from PMP8074 S3 and connect
-it to the APCS array power mux.
+Describe the IPQ8074 APSS CPRv4 controller and its voltage corners.
+Connect the controller to the APCS array power mux, provide the speed
+bin and fusing revision, and reference the TCSR register that supplies
+the firmware CPR mode.
 
-Add a CPU OPP table and connect all four Cortex-A53 CPUs to the APSS
-clock and CPR power domain. This enables CPU frequency scaling, with
-each CPU OPP requiring the corresponding CPR voltage corner.
+Connect all four Cortex-A53 CPUs to the APSS clock and CPR power
+domain. Map each CPU OPP to the CPR performance level required for
+that frequency so that CPUFreq can scale the voltage and frequency
+together.
 
 The cpufreq driver uses the SoC ID to select AC or HK frequencies. AC
 supports up to 1.3824 GHz and HK up to 2.208 GHz.
 
+Leave the controller disabled until the board supplies its regulator.
+
+Co-developed-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: Robert Marko <robimarko@gmail.com>
 ---
- arch/arm64/boot/dts/qcom/ipq8074.dtsi | 138 ++++++++++++++++++++++++++
- 1 file changed, 138 insertions(+)
+ arch/arm64/boot/dts/qcom/ipq8074.dtsi | 136 ++++++++++++++++++++++++++
+ 1 file changed, 136 insertions(+)
 
 --- a/arch/arm64/boot/dts/qcom/ipq8074.dtsi
 +++ b/arch/arm64/boot/dts/qcom/ipq8074.dtsi
@@ -36,7 +42,7 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +			clocks = <&apcs_glb APCS_ALIAS0_CORE_CLK>;
 +			clock-names = "cpu";
 +			operating-points-v2 = <&cpu_opp_table>;
-+			power-domains = <&apc_cpr 0>;
++			power-domains = <&apc_cpr>;
 +			power-domain-names = "cpr";
  		};
  
@@ -48,7 +54,7 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +			clocks = <&apcs_glb APCS_ALIAS0_CORE_CLK>;
 +			clock-names = "cpu";
 +			operating-points-v2 = <&cpu_opp_table>;
-+			power-domains = <&apc_cpr 0>;
++			power-domains = <&apc_cpr>;
 +			power-domain-names = "cpr";
  		};
  
@@ -60,7 +66,7 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +			clocks = <&apcs_glb APCS_ALIAS0_CORE_CLK>;
 +			clock-names = "cpu";
 +			operating-points-v2 = <&cpu_opp_table>;
-+			power-domains = <&apc_cpr 0>;
++			power-domains = <&apc_cpr>;
 +			power-domain-names = "cpr";
  		};
  
@@ -72,46 +78,40 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +			clocks = <&apcs_glb APCS_ALIAS0_CORE_CLK>;
 +			clock-names = "cpu";
 +			operating-points-v2 = <&cpu_opp_table>;
-+			power-domains = <&apc_cpr 0>;
++			power-domains = <&apc_cpr>;
 +			power-domain-names = "cpr";
  		};
  
  		l2_0: l2-cache {
-@@ -78,6 +99,89 @@
+@@ -78,6 +99,83 @@
  		};
  	};
  
 +	cpr_opp_table: opp-table-cpr {
-+		compatible = "operating-points-v2-qcom-level";
++		compatible = "operating-points-v2";
 +
 +		cpr_opp1: opp-1 {
 +			opp-level = <1>;
-+			qcom,opp-fuse-level = <1>;
 +		};
 +
 +		cpr_opp2: opp-2 {
 +			opp-level = <2>;
-+			qcom,opp-fuse-level = <2>;
 +		};
 +
 +		cpr_opp3: opp-3 {
 +			opp-level = <3>;
-+			qcom,opp-fuse-level = <2>;
 +		};
 +
 +		cpr_opp4: opp-4 {
 +			opp-level = <4>;
-+			qcom,opp-fuse-level = <3>;
 +		};
 +
 +		cpr_opp5: opp-5 {
 +			opp-level = <5>;
-+			qcom,opp-fuse-level = <3>;
 +		};
 +
 +		cpr_opp6: opp-6 {
 +			opp-level = <6>;
-+			qcom,opp-fuse-level = <4>;
 +		};
 +	};
 +
@@ -167,17 +167,16 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
  	pmu {
  		compatible = "arm,cortex-a53-pmu";
  		interrupts = <GIC_PPI 7 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_HIGH)>;
-@@ -878,6 +982,40 @@
+@@ -883,6 +981,44 @@
  			timeout-sec = <30>;
  		};
  
 +		apc_cpr: power-controller@b018000 {
 +			compatible = "qcom,ipq8074-cpr4";
 +			reg = <0x0b018000 0x4000>;
-+			interrupts = <GIC_SPI 15 IRQ_TYPE_EDGE_RISING>;
 +			clocks = <&xo>;
-+			vdd-supply = <&s3>;
-+			#power-domain-cells = <1>;
++			interrupts = <GIC_SPI 15 IRQ_TYPE_EDGE_RISING>;
++			#power-domain-cells = <0>;
 +			operating-points-v2 = <&cpr_opp_table>;
 +			nvmem-cells = <&cpr_efuse_ro_sel0>,
 +				      <&cpr_efuse_init_voltage0>,
@@ -193,7 +192,9 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +				      <&cpr_efuse_ro_sel3>,
 +				      <&cpr_efuse_init_voltage3>,
 +				      <&cpr_efuse_quot3>,
-+				      <&cpr_efuse_quot3_offset>;
++				      <&cpr_efuse_quot3_offset>,
++				      <&cpr_efuse_speedbin>,
++				      <&cpr_efuse_revision>;
 +			nvmem-cell-names = "cpr0_ring_osc1", "cpr0_init_voltage1",
 +					   "cpr0_quotient1", "cpr0_ring_osc2",
 +					   "cpr0_init_voltage2", "cpr0_quotient2",
@@ -201,8 +202,11 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +					   "cpr0_init_voltage3", "cpr0_quotient3",
 +					   "cpr0_quotient_offset3", "cpr0_ring_osc4",
 +					   "cpr0_init_voltage4", "cpr0_quotient4",
-+					   "cpr0_quotient_offset4";
++					   "cpr0_quotient_offset4", "speedbin",
++					   "fusing-revision";
 +			qcom,apm-ctrl = <&apcs_glb>;
++			qcom,cpr-mode = <&tcsr 0x6008>;
++			status = "disabled";
 +		};
 +
  		apcs_glb: mailbox@b111000 {

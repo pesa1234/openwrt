@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From aac56481f77175396277801c759dd829c8edeeb3 Mon Sep 17 00:00:00 2001
 From: Julius Bairaktaris <julius@bairaktaris.de>
 Date: Sun, 6 Dec 2026 02:00:00 +0100
-Subject: [PATCH] pmdomain: qcom: cpr4: drop the open-loop cold margin when warm
+Subject: [PATCH] pmdomain: qcom: cpr4: drop the open-loop cold margin when
+ warm
 
 The open-loop mode applies the cold adjustment of a rail at every
 temperature: IPQ8074 v2 NPU parts of type 1 run 35 mV (NOM) and 27 mV
@@ -25,6 +26,9 @@ the driver is bound again.
 
 Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 ---
+ drivers/pmdomain/qcom/cpr4.c | 293 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 293 insertions(+)
+
 --- a/drivers/pmdomain/qcom/cpr4.c
 +++ b/drivers/pmdomain/qcom/cpr4.c
 @@ -28,6 +28,7 @@
@@ -32,10 +36,10 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  #include <linux/soc/qcom/smem.h>
  #include <linux/string.h>
 +#include <linux/thermal.h>
- #include <linux/workqueue.h>
  
  #include <dt-bindings/arm/qcom,ids.h>
-@@ -314,6 +315,12 @@ struct cpr_drv {
+ 
+@@ -342,6 +343,12 @@ struct cpr_drv {
  
  	const struct cpr_desc	*desc;
  	struct dentry		*debugfs;
@@ -48,7 +52,7 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  };
  
  static int cpr_populate_ring_osc_idx(struct device *dev,
-@@ -1731,6 +1738,271 @@ static void cpr_open_loop_set_corners(st
+@@ -1730,6 +1737,286 @@ static void cpr_open_loop_set_corners(st
  	}
  }
  
@@ -84,7 +88,7 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 +		thread = &drv->threads[i];
 +		if (!thread->corner)
 +			continue;
-+		ret = cpr_commit_state(thread);
++		ret = cpr_commit_state(thread, false);
 +		break;
 +	}
 +
@@ -254,6 +258,19 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 +	return sensor;
 +}
 +
++static void cpr_open_loop_cold_exit(void *data)
++{
++	struct cpr_drv *drv = data;
++
++	bus_unregister_notifier(&platform_bus_type, &drv->sensor_nb);
++	of_node_put(drv->sensor_np);
++
++	/* The supply stays on after the cooling device goes away. */
++	guard(mutex)(&drv->lock);
++	if (cpr_open_loop_set_cold(drv, true))
++		dev_err(drv->dev, "cannot restore the cold voltages\n");
++}
++
 +/**
 + * cpr_open_loop_cold_init() - Let a thermal zone drop the cold adjustment
 + * @drv: Main driver structure
@@ -274,7 +291,7 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 +	/* cpr_open_loop_corner_init() set the cold voltages. */
 +	drv->cold = true;
 +
-+	if (!cpr_open_loop_has_cold(drv))
++	if (!IS_ENABLED(CONFIG_THERMAL_OF) || !cpr_open_loop_has_cold(drv))
 +		return 0;
 +
 +	np = cpr_cold_sensor_node(drv->dev->of_node);
@@ -294,25 +311,27 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 +	device_lock(&sensor->dev);
 +
 +	ret = bus_register_notifier(&platform_bus_type, &drv->sensor_nb);
-+	if (!ret) {
-+		cdev = devm_thermal_of_cooling_device_register(drv->dev,
-+							       drv->dev->of_node,
-+							       dev_name(drv->dev),
-+							       drv, &cpr_cold_ops);
-+		if (IS_ERR(cdev)) {
-+			ret = PTR_ERR(cdev);
-+			bus_unregister_notifier(&platform_bus_type,
-+						&drv->sensor_nb);
-+		}
++	if (ret) {
++		of_node_put(np);
++		goto unlock;
 +	}
 +
++	ret = devm_add_action_or_reset(drv->dev, cpr_open_loop_cold_exit, drv);
++	if (ret)
++		goto unlock;
++
++	cdev = devm_thermal_of_cooling_device_register(drv->dev,
++						       drv->dev->of_node,
++						       dev_name(drv->dev),
++						       drv, &cpr_cold_ops);
++	if (IS_ERR(cdev)) {
++		ret = PTR_ERR(cdev);
++		devm_release_action(drv->dev, cpr_open_loop_cold_exit, drv);
++	}
++
++unlock:
 +	device_unlock(&sensor->dev);
 +	put_device(&sensor->dev);
-+
-+	if (ret) {
-+		drv->sensor_np = NULL;
-+		of_node_put(np);
-+	}
 +
 +	return ret;
 +}
@@ -320,7 +339,7 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  /**
   * cpr_open_loop_corner_init() - Set up the corners of an open-loop rail
   * @thread: Structure holding CPR thread-specific parameters
-@@ -1836,6 +2108,12 @@ static int cpr_open_loop_init(struct cpr
+@@ -1839,6 +2126,12 @@ static int cpr_open_loop_init(struct cpr
  			return ret;
  	}
  

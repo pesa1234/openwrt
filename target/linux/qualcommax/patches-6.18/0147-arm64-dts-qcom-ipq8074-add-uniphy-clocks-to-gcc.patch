@@ -52,7 +52,7 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
  
  / {
  	#address-cells = <2>;
-@@ -629,13 +630,25 @@
+@@ -628,13 +629,25 @@
  				 <&pcie_qmp0>,
  				 <&pcie_qmp1>,
  				 <&cmn_pll IPQ8074_BIAS_PLL_CC_CLK>,

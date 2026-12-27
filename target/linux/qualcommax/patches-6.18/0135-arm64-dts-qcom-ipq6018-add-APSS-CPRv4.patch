@@ -1,59 +1,59 @@
-From 3b316701a6f92fa3d695cad211a42140ddcfe5b8 Mon Sep 17 00:00:00 2001
+From 03d6f62888ff4c59e624f4c7a9c9b30c503e85fc Mon Sep 17 00:00:00 2001
 From: Robert Marko <robimarko@gmail.com>
 Date: Tue, 1 Dec 2026 15:54:03 +0100
-Subject: [PATCH 135/135] arm64: dts: qcom: ipq6018: add APSS CPRv4
+Subject: [PATCH] arm64: dts: qcom: ipq6018: add APSS CPRv4
 
-Describe the APSS CPRv4 controller, its fuses, and six voltage levels,
-disabled. On boards with the MP5496 PMIC, enable it with S2 as its
-supply, attach the CPUs to its power domain and connect the CPU OPPs to
-its levels. Allow S2 to reach the lower voltages used by the CPR
-controller.
+Describe the APSS CPRv4 controller, its fuses, and six voltage levels. Use
+a standard OPP table for the CPR performance levels.
+Allow the MP5496 S2 regulator to reach the lower voltages used by the
+CPR controller.
 
-Boards without the MP5496 disable the RPM and have no regulator for the
-CPU rail that Linux can set. They keep the CPU OPP table without
-voltages and scale only the frequency, as they did before.
+Keep the common CPU OPP table available on boards without CPR. Enable the
+controller and link the CPUs and their OPPs to the CPR domain in the MP5496
+DTSI, where the S2 supply is available. Pass the firmware CPR mode register
+from TCSR.
 
-[Julius: CPR domain and CPU levels only on boards with the MP5496]
-
-Signed-off-by: Robert Marko <robimarko@gmail.com>
+Co-developed-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: Robert Marko <robimarko@gmail.com>
 ---
- arch/arm64/boot/dts/qcom/ipq6018-mp5496.dtsi |  53 ++++++++-
- arch/arm64/boot/dts/qcom/ipq6018.dtsi        | 160 +++++++++++++++++++-
- 2 files changed, 200 insertions(+), 13 deletions(-)
+ arch/arm64/boot/dts/qcom/ipq6018-mp5496.dtsi |  54 ++++++-
+ arch/arm64/boot/dts/qcom/ipq6018.dtsi        | 156 ++++++++++++++++++-
+ 2 files changed, 197 insertions(+), 13 deletions(-)
 
 --- a/arch/arm64/boot/dts/qcom/ipq6018-mp5496.dtsi
 +++ b/arch/arm64/boot/dts/qcom/ipq6018-mp5496.dtsi
-@@ -6,20 +6,63 @@
+@@ -6,20 +6,64 @@
  
  #include "ipq6018.dtsi"
  
 +&apc_cpr {
 +	vdd-supply = <&mp5496_s2>;
++
 +	status = "okay";
 +};
 +
  &cpu0 {
 -	cpu-supply = <&mp5496_s2>;
-+	power-domains = <&apc_cpr 0>;
++	power-domains = <&apc_cpr>;
 +	power-domain-names = "cpr";
  };
  
  &cpu1 {
 -	cpu-supply = <&mp5496_s2>;
-+	power-domains = <&apc_cpr 0>;
++	power-domains = <&apc_cpr>;
 +	power-domain-names = "cpr";
  };
  
  &cpu2 {
 -	cpu-supply = <&mp5496_s2>;
-+	power-domains = <&apc_cpr 0>;
++	power-domains = <&apc_cpr>;
 +	power-domain-names = "cpr";
  };
  
  &cpu3 {
 -	cpu-supply = <&mp5496_s2>;
-+	power-domains = <&apc_cpr 0>;
++	power-domains = <&apc_cpr>;
 +	power-domain-names = "cpr";
 +};
 +
@@ -92,7 +92,7 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  };
  
  &rpm_requests {
-@@ -27,7 +70,7 @@
+@@ -27,7 +71,7 @@
  		compatible = "qcom,rpm-mp5496-regulators";
  
  		mp5496_s2: s2 {
@@ -103,7 +103,7 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  		};
 --- a/arch/arm64/boot/dts/qcom/ipq6018.dtsi
 +++ b/arch/arm64/boot/dts/qcom/ipq6018.dtsi
-@@ -103,61 +103,87 @@
+@@ -103,61 +103,81 @@
  
  		opp-864000000 {
  			opp-hz = /bits/ 64 <864000000>;
@@ -163,43 +163,37 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  	};
  
 +	cpr_opp_table: opp-table-cpr {
-+		compatible = "operating-points-v2-qcom-level";
++		compatible = "operating-points-v2";
 +
 +		cpr_opp1: opp-1 {
 +			opp-level = <1>;
-+			qcom,opp-fuse-level = <1>;
 +		};
 +
 +		cpr_opp2: opp-2 {
 +			opp-level = <2>;
-+			qcom,opp-fuse-level = <2>;
 +		};
 +
 +		cpr_opp3: opp-3 {
 +			opp-level = <3>;
-+			qcom,opp-fuse-level = <2>;
 +		};
 +
 +		cpr_opp4: opp-4 {
 +			opp-level = <4>;
-+			qcom,opp-fuse-level = <3>;
 +		};
 +
 +		cpr_opp5: opp-5 {
 +			opp-level = <5>;
-+			qcom,opp-fuse-level = <3>;
 +		};
 +
 +		cpr_opp6: opp-6 {
 +			opp-level = <6>;
-+			qcom,opp-fuse-level = <4>;
 +		};
 +	};
 +
  	pmuv8: pmu {
  		compatible = "arm,cortex-a53-pmu";
  		interrupts = <GIC_PPI 7 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_HIGH)>;
-@@ -328,6 +354,86 @@
+@@ -328,6 +348,86 @@
  				reg = <0x135 0x1>;
  				bits = <7 1>;
  			};
@@ -286,16 +280,16 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  		};
  
  		prng: qrng@e3000 {
-@@ -753,6 +859,44 @@
+@@ -753,6 +853,46 @@
  			timeout-sec = <10>;
  		};
  
 +		apc_cpr: power-controller@b018000 {
 +			compatible = "qcom,ipq6018-cpr4";
 +			reg = <0x0 0x0b018000 0x0 0x4000>;
-+			interrupts = <GIC_SPI 15 IRQ_TYPE_EDGE_RISING>;
 +			clocks = <&xo>;
-+			#power-domain-cells = <1>;
++			interrupts = <GIC_SPI 15 IRQ_TYPE_EDGE_RISING>;
++			#power-domain-cells = <0>;
 +			operating-points-v2 = <&cpr_opp_table>;
 +			nvmem-cells = <&cpr_efuse_ro_sel0>,
 +				      <&cpr_efuse_init_voltage0>,
@@ -324,7 +318,9 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 +					   "cpr0_quotient_offset4", "speedbin",
 +					   "fusing-revision";
 +			qcom,apm-ctrl = <&apcs_glb>;
++			qcom,cpr-mode = <&tcsr 0x6008>;
 +			qcom,mem-acc-ctrl = <&tcsr>;
++
 +			status = "disabled";
 +		};
 +

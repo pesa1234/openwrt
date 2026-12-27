@@ -1,17 +1,16 @@
-From b3f52735355c0b19c393001995729e13031dd635 Mon Sep 17 00:00:00 2001
+From 0ba89983a48c4a7c7cd991b6f06b46999f8959d5 Mon Sep 17 00:00:00 2001
 From: Robert Marko <robimarko@gmail.com>
 Date: Tue, 1 Dec 2026 15:53:44 +0100
-Subject: [PATCH 132/135] dt-bindings: power: add IPQ6018 APSS CPRv4 support
+Subject: [PATCH] dt-bindings: power: add IPQ6018 APSS CPRv4 support
 
-IPQ6018 uses the CPRv4 APSS controller with four fuse corners, but its
-fuse locations differ from IPQ8074. Document the extra speed bin and
-fuse revision cells and the TCSR memory access controller used at the
-highest CPU corner.
+Add the IPQ6018 APSS CPRv4 compatible and document the TCSR memory
+access controller used at the highest CPU corner. IPQ6018 uses the
+same calibration cell names and CPR mode field as IPQ8074.
 
 Signed-off-by: Robert Marko <robimarko@gmail.com>
 ---
- .../bindings/power/avs/qcom,cpr4.yaml         | 39 +++++++++++++++++--
- 1 file changed, 36 insertions(+), 3 deletions(-)
+ .../bindings/power/avs/qcom,cpr4.yaml         | 25 ++++++++++++++++---
+ 1 file changed, 22 insertions(+), 3 deletions(-)
 
 --- a/Documentation/devicetree/bindings/power/avs/qcom,cpr4.yaml
 +++ b/Documentation/devicetree/bindings/power/avs/qcom,cpr4.yaml
@@ -37,7 +36,7 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
  
    reg:
      maxItems: 1
-@@ -33,12 +36,17 @@ properties:
+@@ -78,6 +81,10 @@ properties:
      $ref: /schemas/types.yaml#/definitions/phandle
      description: APCS global block containing the APSS array power mux
  
@@ -45,35 +44,13 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +    $ref: /schemas/types.yaml#/definitions/phandle
 +    description: TCSR block controlling IPQ6018 APSS memory access
 +
-   '#power-domain-cells':
-     const: 1
- 
-   operating-points-v2: true
- 
-   nvmem-cells:
-+    minItems: 15
+   qcom,cpr-mode:
+     $ref: /schemas/types.yaml#/definitions/phandle-array
      items:
-       - description: Fuse corner 1 ring oscillator
-       - description: Fuse corner 1 initial voltage
-@@ -55,8 +63,11 @@ properties:
-       - description: Fuse corner 4 initial voltage
-       - description: Fuse corner 4 target quotient
-       - description: Fuse corner 4 quotient offset
-+      - description: IPQ6018 CPU speed bin
-+      - description: IPQ6018 CPR fusing revision
+@@ -91,6 +98,18 @@ properties:
+       selects open loop on the fused voltages, 3 closed loop; 0 leaves the
+       choice to the operating system.
  
-   nvmem-cell-names:
-+    minItems: 15
-     items:
-       - const: cpr0_ring_osc1
-       - const: cpr0_init_voltage1
-@@ -73,6 +84,28 @@ properties:
-       - const: cpr0_init_voltage4
-       - const: cpr0_quotient4
-       - const: cpr0_quotient_offset4
-+      - const: speedbin
-+      - const: fusing-revision
-+
 +allOf:
 +  - if:
 +      properties:
@@ -82,17 +59,10 @@ Signed-off-by: Robert Marko <robimarko@gmail.com>
 +    then:
 +      required:
 +        - qcom,mem-acc-ctrl
-+      properties:
-+        nvmem-cells:
-+          minItems: 17
-+        nvmem-cell-names:
-+          minItems: 17
 +    else:
 +      properties:
-+        nvmem-cells:
-+          maxItems: 15
-+        nvmem-cell-names:
-+          maxItems: 15
- 
++        qcom,mem-acc-ctrl: false
++
  required:
    - compatible
+   - reg
