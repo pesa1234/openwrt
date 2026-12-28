@@ -1,0 +1,79 @@
+#!/bin/sh
+
+# What luci-app-advanced has for the way to the Internet, as the SQM line
+# test, belongs on the router. An access point that only bridges its stations
+# to the LAN has no such way of its own: its default routes all leave from a
+# bridge on which the firewall does not masquerade. Mark that for LuCI, which
+# leaves those pages out of the menu while the mark is there.
+
+MARKER=/var/run/advanced-dumb-ap
+
+case "$ACTION" in
+	ifup|ifdown) ;;
+	*) exit 0 ;;
+esac
+
+. /lib/functions.sh
+
+masq_networks=
+masq_devices=
+
+masq_zone() {
+	local masq list
+
+	config_get_bool masq "$1" masq 0
+	[ "$masq" = 1 ] || return
+
+	config_get list "$1" network
+	masq_networks="$masq_networks $list"
+	config_get list "$1" device
+	masq_devices="$masq_devices $list"
+}
+
+# 0: it only bridges, 1: it routes, 2: no default route to tell from
+only_bridges() {
+	local devs dev net dump
+
+	devs=$(ip -4 route show default 2>/dev/null |
+		sed -n 's/.* dev \([^ ]*\).*/\1/p' | sort -u)
+	[ -n "$devs" ] || return 2
+
+	config_load firewall
+	config_foreach masq_zone zone
+	dump=$(ubus call network.interface dump 2>/dev/null)
+
+	for dev in $devs; do
+		[ -d "/sys/class/net/$dev/bridge" ] || return 1
+
+		case " $masq_devices " in
+			*" $dev "*) return 1 ;;
+		esac
+
+		for net in $(echo "$dump" |
+				jsonfilter -e "@.interface[@.l3_device=\"$dev\"].interface"); do
+			case " $masq_networks " in
+				*" $net "*) return 1 ;;
+			esac
+		done
+	done
+
+	return 0
+}
+
+only_bridges
+case $? in
+	0)
+		[ -e "$MARKER" ] && exit 0
+		: > "$MARKER"
+		;;
+	1)
+		[ -e "$MARKER" ] || exit 0
+		rm -f "$MARKER"
+		;;
+	*)
+		exit 0
+		;;
+esac
+
+# LuCI works the menu out once and keeps it
+rm -f /tmp/luci-indexcache.*.json
