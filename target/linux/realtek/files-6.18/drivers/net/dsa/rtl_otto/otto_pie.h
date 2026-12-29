@@ -25,13 +25,41 @@
 struct pie_rule;
 struct otto_dsa_priv;
 
+/* What debugfs shows of a PIE block */
+struct otto_pie_tc_block {
+	u16 used;
+	u8 templates[2];
+	bool ingress;
+	bool flow;	/* flow offload can reserve it */
+	bool iacl;	/* in the IACL phase, not in the VACL phase */
+	bool lookup;
+	bool failed;	/* out of service until reprobe */
+};
+
+struct otto_pie_tc_status {
+	struct otto_pie_tc_block blocks[MAX_PIE_ENTRIES / PIE_BLOCK_SIZE];
+	int n_blocks;
+	bool flow_reserved;
+};
+
 struct otto_pie_cfg {
 	int n_blocks;
+	int tc_blocks;	/* blocks searched for tc rules, from block 0 */
+	int group_blocks;	/* blocks that form a logical block */
+	int flow_first;		/* first entry flow offload can reserve, 0 for none */
 	bool rule_id_is_log_counter;	/* PIE rule ID doubles as the LOG counter ID */
 	bool cls_flower;		/* Supports ingress tc flower offload */
 	int (*init)(struct otto_dsa_priv *priv);
-	int (*rule_add)(struct otto_dsa_priv *priv, struct pie_rule *pr);
-	void (*rule_rm)(struct otto_dsa_priv *priv, struct pie_rule *pr);
+	/* The template of a block that covers a row, and writing a row */
+	int (*rule_template)(struct otto_dsa_priv *priv, const struct pie_rule *pr, int block);
+	int (*rule_install)(struct otto_dsa_priv *priv, struct pie_rule *pr, int idx);
+	/* For a row that could not be cleared: take its block out of service */
+	void (*block_disable)(struct otto_dsa_priv *priv, int block);
+	/* Fills in all but the used rows and the failed state. A family without
+	 * it has no TC debugfs.
+	 */
+	void (*tc_block_status)(struct otto_dsa_priv *priv, int block,
+				struct otto_pie_tc_block *b);
 
 	/* RTL83xx L3 and tag gate */
 	int l3_first;	/* first of the entries kept for L3 routes */
@@ -39,7 +67,6 @@ struct otto_pie_cfg {
 	int gate_rules;	/* tag gate before the traps and routes */
 	int (*rule_read)(struct otto_dsa_priv *priv, int idx, struct pie_rule *pr);
 	int (*rule_write)(struct otto_dsa_priv *priv, int idx, struct pie_rule *pr);
-	int (*rule_install)(struct otto_dsa_priv *priv, struct pie_rule *pr, int idx);
 };
 
 extern const struct otto_pie_cfg otto_pie_838x_cfg;
@@ -53,6 +80,12 @@ int otto_pie_83xx_l3_rule_read(struct otto_dsa_priv *priv, int row, struct pie_r
 int otto_pie_83xx_l3_rule_write(struct otto_dsa_priv *priv, int row, struct pie_rule *pr);
 int otto_pie_83xx_gate_rule_write(struct otto_dsa_priv *priv, int i, struct pie_rule *pr);
 
+int otto_pie_rule_rows(const struct pie_rule *pr);
+bool otto_pie_rule_needs_pair(const struct pie_rule *pr);
+bool otto_pie_rule_fits(struct otto_dsa_priv *priv, const struct pie_rule *pr, int idx);
+int otto_pie_rule_install(struct otto_dsa_priv *priv, struct pie_rule *pr, int idx);
+int otto_pie_rule_clear(struct otto_dsa_priv *priv, int idx, int rows);
+void otto_pie_tc_status(struct otto_dsa_priv *priv, struct otto_pie_tc_status *status);
 void otto_pie_839x_rule_dump(struct pie_rule *pr);
 void otto_pie_930x_rule_dump_raw(u32 r[]);
 int otto_pie_930x_flow_reserve(struct otto_dsa_priv *priv);

@@ -19,8 +19,10 @@
 
 #define QCA_PPE_MAX_PORTS		8
 #define QCA_PPE_CPU_PORT		0
-/* One VSI per bridge; VSI 0 carries the standalone ports. */
-#define QCA_PPE_MAX_BRIDGES		(PPE_VSI_MAX - 1)
+/* One VSI per bridge; VSI 0 carries the standalone ports, the last one what no
+ * VLAN of a filtering port takes.
+ */
+#define QCA_PPE_MAX_BRIDGES		(PPE_VSI_MAX - 2)
 
 /* Flow table op engine */
 #define PPE_TBL_OP_ADD		0
@@ -1224,6 +1226,7 @@
 #define PPE_BM_PHY_START		8
 
 #define PPE_VSI_MAX			32
+#define PPE_VSI_NO_VLAN			(PPE_VSI_MAX - 1)
 #define PPE_VSI_INVALID			U32_MAX
 /* The ingress L3 interfaces: one per VSI, numbered as the VSI, then one per
  * port for a port outside every bridge. Egress interfaces are allocated above.
@@ -1251,6 +1254,7 @@
 #define PPE_TRUNK_GROUPS		2
 
 #define PPE_XLT_TBL_NUM			64
+#define PPE_XLT_NO_VLAN			(PPE_XLT_TBL_NUM - 1)
 #define PPE_XLT_MISS_DROP		1
 #define PPE_XLT_CVID_ADDORREPLACE	1
 #define PPE_XLT_CVID_DEL		2
@@ -1624,12 +1628,13 @@ struct qca_ppe_priv {
 	int uplink_dev;
 	char uplink_name[IFNAMSIZ];
 	/* Where the uplink device meets the switch: the port, and the VLAN and
-	 * PPPoE session on it, zero for none. ul_port is PPE_UL_UNKNOWN while
-	 * the path is not known, and PPE_UL_FOREIGN when it leads to a port of
-	 * another switch. ul_tpid is the VLAN's protocol, zero when the port
-	 * carries more than one tag. ul_dev is the uplink_dev the path was resolved
-	 * for, zero when the upload shaper's device stood in. Written under
-	 * flow_lock and ul_seq.
+	 * PPPoE session on it, zero for none. ul_port is PPE_UL_UNKNOWN when no
+	 * uplink is named and the upload shaper's device leads to no port, and
+	 * PPE_UL_NONE when the uplink is on another switch or a named one has no
+	 * path. ul_tpid is the VLAN's protocol, zero when the port carries more
+	 * than one tag. ul_dev is the uplink_dev the path was resolved for, zero
+	 * when the upload shaper's device stood in. Written under flow_lock and
+	 * ul_seq.
 	 */
 	int ul_dev;
 	int ul_port;
@@ -1985,7 +1990,7 @@ int ppe_flow_shaper_set(struct qca_ppe_priv *priv, bool upload,
 
 /* Values of ul_port that name no port of this switch. */
 #define PPE_UL_UNKNOWN		(-1)
-#define PPE_UL_FOREIGN		(-2)
+#define PPE_UL_NONE		(-2)
 
 /* An ifindex takes all of an int, so the flags go above it. */
 #define PPE_XDEV_IFINDEX	GENMASK_ULL(31, 0)

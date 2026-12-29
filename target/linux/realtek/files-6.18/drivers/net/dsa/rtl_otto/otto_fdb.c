@@ -17,7 +17,6 @@
 
 #include "otto_fdb.h"
 #include "otto_l2.h"
-#include "otto_l3.h"
 #include "otto_lag.h"
 #include "otto_dsa.h"
 
@@ -163,7 +162,7 @@ static void otto_fdb_hold_put(struct otto_dsa_priv *priv,
 
 /* The record a next hop holds its entry by, while that hold still counts */
 static struct otto_l2_hold *otto_fdb_nexthop_hold(struct otto_dsa_priv *priv,
-						  struct otto_l3_nexthop *nh)
+						  struct otto_fdb_nexthop *nh)
 {
 	struct otto_l2_hold *h;
 
@@ -181,7 +180,7 @@ static struct otto_l2_hold *otto_fdb_nexthop_hold(struct otto_dsa_priv *priv,
  * through it any more
  */
 static void otto_fdb_nexthop_release(struct otto_dsa_priv *priv,
-				     struct otto_l3_nexthop *nh)
+				     struct otto_fdb_nexthop *nh)
 {
 	struct otto_l2_hold *h = otto_fdb_nexthop_hold(priv, nh);
 	struct otto_l2_entry e = {};
@@ -253,14 +252,49 @@ static bool otto_fdb_port_alone(struct otto_dsa_priv *priv, int port)
 	       !(priv->lagmembers & BIT_ULL(port));
 }
 
+/* Find the L2 entry for the gateway @nh names behind @port, or a free one if nothing
+ * is learnt there. Returns its index, or -ENOENT if a next hop cannot name it.
+ */
+static int otto_fdb_nexthop_find(struct otto_dsa_priv *priv, const struct otto_fdb_nexthop *nh,
+				 int port, struct otto_l2_entry *e)
+{
+	u64 seed = priv->l2->hash_seed(nh->mac, nh->rvid);
+	int idx;
+
+	idx = otto_fdb_port_alone(priv, port) ? otto_l2_find_slot(priv, seed, e) :
+						otto_l2_find(priv, seed, e);
+
+	return idx >= 0 && otto_l2_nexthop_reaches(priv, idx) ? idx : -ENOENT;
+}
+
+/* Whether somebody else needs the entry @e of a gateway behind @port. It is one per
+ * address and VID, not per port. A standalone route must not take over an entry held
+ * by the bridge, a VLAN upper, or @routes others, or learnt on another port. A bridge
+ * or LAG route must not reuse an entry pointing at a standalone port.
+ */
+static bool otto_fdb_nexthop_taken(struct otto_dsa_priv *priv, const struct otto_l2_entry *e,
+				   const struct otto_l2_hold *h, int port, unsigned int routes)
+{
+	if (!e->valid)
+		return false;
+
+	if (!otto_fdb_port_alone(priv, port))
+		return !e->is_trunk && otto_fdb_port_alone(priv, e->port);
+
+	return (e->is_trunk || e->port != port) &&
+	       (routes || (h && (h->fdb || h->vlan_mac_vid)) ||
+		(!e->is_static && (e->is_trunk || e->port != priv->r->port_ignore)));
+}
+
 /* Add an L2 nexthop entry for the L3 routing system / PIE forwarding in the SoC
  * Use VID and MAC in otto_l2_entry to find the entry the switch holds for the
  * gateway and mark it as a nexthop by setting its nexthop bit
  * @port is the port the gateway's device stands for, negative if it has none
- * Called from the L3 layer
+ * @route_id is the DMAC index or route ID stored in the L2 entry.
  * Its L2 index is filled into nh->l2_id
  */
-int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh, int port)
+int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_fdb_nexthop *nh,
+			 int port, int route_id)
 {
 	struct otto_l2_entry e = {};
 	u64 seed = priv->l2->hash_seed(nh->mac, nh->rvid);
@@ -279,7 +313,7 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh,
 	/* A host cannot move off a port in no bridge and no LAG */
 	alone = otto_fdb_port_alone(priv, port);
 
-	idx = alone ? otto_l2_find_slot(priv, seed, &e) : otto_l2_find(priv, seed, &e);
+	idx = otto_fdb_nexthop_find(priv, nh, port, &e);
 
 	/* With a next hop that has no port, an RTL930x delivers every forwarded
 	 * frame twice, once from the switch and once from the Linux stack, and
@@ -291,9 +325,9 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh,
 	 * address in a CAM entry the next hops cannot name, and with no row
 	 * free.
 	 */
-	if (idx < 0 || !otto_l2_nexthop_reaches(priv, idx)) {
+	if (idx < 0) {
 		otto_fdb_nexthop_release(priv, nh);
-		return -ENOENT;
+		return idx;
 	}
 
 	h = otto_fdb_nexthop_hold(priv, nh);
@@ -310,16 +344,7 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh,
 		nh->l2_hold = h->gen;
 	}
 
-	/* The entry is one per address and VID, not per port. A standalone
-	 * route must not take over an entry held by the bridge, a VLAN upper,
-	 * or another route, or learnt on another port. A bridge or LAG route
-	 * must not reuse an entry pointing at a standalone port.
-	 */
-	if (e.valid &&
-	    ((alone && (e.is_trunk || e.port != port) &&
-	      (h->fdb || h->vlan_mac_vid || h->routes > 1 ||
-	       (!e.is_static && (e.is_trunk || e.port != priv->r->port_ignore)))) ||
-	     (!alone && !e.is_trunk && otto_fdb_port_alone(priv, e.port)))) {
+	if (otto_fdb_nexthop_taken(priv, &e, h, port, h->routes - 1)) {
 		otto_fdb_nexthop_release(priv, nh);
 		return -EBUSY;
 	}
@@ -343,14 +368,14 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh,
 	 * hop, or, on RTL839x, the row of the device's old MAC.
 	 */
 	if (e.next_hop) {
-		if (e.nh_route_id == nh->dmac_id)
+		if (e.nh_route_id == route_id)
 			return 0;
-		e.nh_route_id = nh->dmac_id;
+		e.nh_route_id = route_id;
 		otto_l2_write(priv, idx, &e);
 		return 0;
 	}
 	e.next_hop = true;
-	e.nh_route_id = nh->dmac_id;		/* DMAC entry or route ID takes place of VID */
+	e.nh_route_id = route_id;		/* DMAC entry or route ID takes place of VID */
 	e.nh_vlan_target = false;
 
 	otto_l2_write(priv, idx, &e);
@@ -361,7 +386,7 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh,
 /* Whether the row of @nh still holds the entry it took, as a next hop on the
  * same port
  */
-bool otto_fdb_nexthop_current(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh)
+bool otto_fdb_nexthop_current(struct otto_dsa_priv *priv, struct otto_fdb_nexthop *nh)
 {
 	struct otto_l2_entry e = {};
 
@@ -372,22 +397,33 @@ bool otto_fdb_nexthop_current(struct otto_dsa_priv *priv, struct otto_l3_nexthop
 	       e.next_hop && e.port == nh->port;
 }
 
-/* Whether the switch has learnt the gateway @nh names in its VID, in an entry a
- * next hop can name, so that a route waiting for it can take it now
+/* Whether a route that waits for the L2 entry of the gateway @nh names can take it
+ * now: the switch has learnt the address in its VID, in an entry a next hop can name.
+ * Behind a standalone port nothing is learnt, there the route writes the entry
+ * itself, and a free one will do.
  */
-bool otto_fdb_nexthop_learnt(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh)
+bool otto_fdb_nexthop_ready(struct otto_dsa_priv *priv, struct otto_fdb_nexthop *nh, int port)
 {
 	struct otto_l2_entry e = {};
-	int idx;
+	struct otto_l2_hold *h;
+	unsigned int routes;
 
 	guard(mutex)(&priv->reg_mutex);
 
-	idx = otto_l2_find(priv, priv->l2->hash_seed(nh->mac, nh->rvid), &e);
+	if (otto_fdb_nexthop_find(priv, nh, port, &e) < 0)
+		return false;
 
-	return idx >= 0 && otto_l2_nexthop_reaches(priv, idx);
+	h = otto_fdb_hold_lookup(priv, priv->l2->hash_seed(nh->mac, nh->rvid));
+
+	routes = h ? h->routes : 0;
+	/* A route that was refused may still hold it */
+	if (h && otto_fdb_nexthop_hold(priv, nh) == h)
+		routes--;
+
+	return !otto_fdb_nexthop_taken(priv, &e, h, port, routes);
 }
 
-void otto_fdb_nexthop_del(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh)
+void otto_fdb_nexthop_del(struct otto_dsa_priv *priv, struct otto_fdb_nexthop *nh)
 {
 	guard(mutex)(&priv->reg_mutex);
 
@@ -573,7 +609,7 @@ int otto_fdb_port_add(struct dsa_switch *ds, int port,
 	 */
 	if (e.valid && e.next_hop && h->routes && !e.is_trunk &&
 	    e.port != port && otto_fdb_is_user_port(priv, e.port))
-		otto_l3_port_changed(priv, e.port);
+		otto_dsa_fdb_port_changed(priv, e.port);
 
 	otto_fdb_uc_entry_setup(&e, port, hw_vid, mac);
 	if (use_trunk)
