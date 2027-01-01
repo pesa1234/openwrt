@@ -12,7 +12,7 @@ PKG_NAME:=mac80211
 
 PKG_SOURCE_VERSION:=7.2
 PKG_VERSION:=$(subst -,_,$(PKG_SOURCE_VERSION))
-PKG_RELEASE:=25
+PKG_RELEASE:=26
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=COPYING
 
@@ -145,10 +145,14 @@ define KernelPackage/mac80211/config
 	config PACKAGE_MAC80211_DEBUGFS
 		bool "Export mac80211 internals in DebugFS"
 		select KERNEL_DEBUG_FS
-		default y
+		default y if !SMALL_FLASH
 		help
 		  Select this to see extensive information about
 		  the internal state of mac80211 in debugfs.
+
+		  Note: Disabling this also omits driver debugfs entries
+		  such as ath9k/ath5k chanbw (5/10 MHz channel width
+		  control used by legacy WIFI_SCRIPTS_UCODE=n setups).
 
 	config PACKAGE_MAC80211_TRACING
 		bool "Enable tracing (mac80211 and supported drivers)"

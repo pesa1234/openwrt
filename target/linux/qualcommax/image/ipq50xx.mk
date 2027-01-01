@@ -228,6 +228,25 @@ define Device/iodata_wn-dax3000gr
 endef
 TARGET_DEVICES += iodata_wn-dax3000gr
 
+define Device/iodata_wn-dax5400qr
+	$(call Device/FitImageLzma)
+	DEVICE_VENDOR := I-O DATA
+	DEVICE_MODEL := WN-DAX5400QR
+	DEVICE_DTS_CONFIG := config@mp03.1
+	SOC := ipq5018
+	KERNEL_IN_UBI := 1
+	BLOCKSIZE := 128k
+	PAGESIZE := 2048
+	IMAGE_SIZE := 52480k
+	NAND_SIZE := 128m
+	IMAGES += factory.bin
+	IMAGE/factory.bin := append-ubi | qsdk-ipq-factory-nand | \
+		mstc-header 4.04(XZC.1)b90 0x480
+	DEVICE_PACKAGES := ath11k-firmware-ipq5018 ath11k-firmware-qcn9074 \
+		ipq-wifi-iodata_wn-dax5400qr kmod-ath11k-pci kmod-phy-realtek
+endef
+TARGET_DEVICES += iodata_wn-dax5400qr
+
 define Device/linksys_ipq50xx_mx_base
 	$(call Device/FitImageLzma)
 	DEVICE_VENDOR := Linksys
@@ -391,6 +410,26 @@ define Device/tplink_eap650-outdoor-v1
 endef
 TARGET_DEVICES += tplink_eap650-outdoor-v1
 
+define Device/tplink_eap650-wall-v1
+	$(call Device/FitImageLzma)
+	$(call Device/UbiFit)
+	DEVICE_VENDOR := TP-Link
+	DEVICE_MODEL := EAP650-Wall
+	DEVICE_VARIANT := v1
+	# bootipq reads the volume `kernel` and boots it as
+	# bootm <addr>#config@$(tp_config_name), tp_config_name=config@EAP650-Wall_1_0_0
+	DEVICE_DTS_CONFIG := config@EAP650-Wall_1_0_0
+	BLOCKSIZE := 128k
+	PAGESIZE := 2048
+	SUBPAGESIZE := 512
+	VID_HDR_OFFSET := 2048
+	IMAGE_SIZE := 34816k
+	NAND_SIZE := 128m
+	SOC := ipq5018
+	DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 kmod-dsa-rtl8365mb
+endef
+TARGET_DEVICES += tplink_eap650-wall-v1
+
 define Device/tplink_re700x
 	$(call Device/FitImage)
 	$(call Device/UbiFit)
@@ -470,6 +509,13 @@ define Device/xiaomi_ax6000
 		ipq-wifi-xiaomi_ax6000
 endef
 TARGET_DEVICES += xiaomi_ax6000
+
+define Device/xiaomi_cr8818
+	$(call Device/xiaomi_ipq50xx_ax_base)
+	DEVICE_MODEL := CR8818
+	DEVICE_DTS_CONFIG := config@mp03.3
+endef
+TARGET_DEVICES += xiaomi_cr8818
 
 define Device/xiaomi_redmi-ax5400
 	$(call Device/xiaomi_ipq50xx_ax_base)

@@ -83,7 +83,7 @@ linksys_bootconfig_set_primaryboot() {
 		echo "failed to toggle primaryboot on 0:HLOS part"
 		return 1
 	}
-	
+
 	set_bootconfig_primaryboot "$tempfile" "rootfs" $2
 	[ $? -ne 0 ] && {
 		echo "failed to toggle primaryboot for rootfs part"
@@ -181,7 +181,8 @@ platform_pre_upgrade() {
 	avm,fritzbox-4050)
 		fritzbox_remove_oem_ubi_volumes
 		;;
-	xiaomi,ax6000)
+	xiaomi,ax6000|\
+	xiaomi,cr8818)
 		xiaomi_initramfs_prepare
 		;;
 	esac
@@ -202,10 +203,11 @@ platform_do_upgrade() {
 	cmcc,rax3000q|\
 	elecom,wrc-x3000gs2|\
 	elecom,wrc-x3000gst2|\
-	iodata,wn-dax3000gr)
+	iodata,wn-dax3000gr|\
+	iodata,wn-dax5400qr)
 		local delay
 
-		delay=$(fw_printenv bootdelay)
+		delay=$(fw_printenv -n bootdelay)
 		[ -z "$delay" ] || [ "$delay" -eq "0" ] && \
 			fw_setenv bootdelay 3
 
@@ -295,6 +297,7 @@ platform_do_upgrade() {
 		;;
 	tplink,archer-ax55-v1|\
 	tplink,eap650-outdoor-v1|\
+	tplink,eap650-wall-v1|\
 	tplink,re700x)
 		# Dual boot: install into the inactive rootfs/rootfs_1 slot,
 		# then point tp_boot_idx at it. The running slot is left
@@ -334,6 +337,7 @@ platform_do_upgrade() {
 		nand_do_upgrade "$1"
 		;;
 	xiaomi,ax6000|\
+	xiaomi,cr8818|\
 	xiaomi,redmi-ax5400)
 		# Make sure that UART is enabled
 		fw_setenv boot_wait on

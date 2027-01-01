@@ -10,6 +10,7 @@ ipq50xx_setup_interfaces()
 	elecom,wrc-x3000gs2|\
 	elecom,wrc-x3000gst2|\
 	iodata,wn-dax3000gr|\
+	iodata,wn-dax5400qr|\
 	linksys,mr2000|\
 	linksys,mr5500|\
 	tplink,archer-ax55-v1|\
@@ -47,6 +48,10 @@ ipq50xx_setup_interfaces()
 		ucidef_set_network_device_conduit "lan3" "eth1"
 		ucidef_set_network_device_conduit "wan" "eth0"
 		;;
+	xiaomi,cr8818)
+		ucidef_set_interface "wan_sw" device "sw-cpu sw-wan" protocol none ipv6 0
+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
+		;;
 	xunison,exigo-hub-d50-5g)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
 		;;
@@ -54,6 +59,9 @@ ipq50xx_setup_interfaces()
 	tplink,re700x|\
 	ubnt,unifi-6-pro)
 		ucidef_set_interface_lan "lan" "dhcp"
+		;;
+	tplink,eap650-wall-v1)
+		ucidef_set_interface_lan "lan1 lan2" "dhcp"
 		;;
 	zte,t5400)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "eth0"
@@ -96,6 +104,15 @@ ipq50xx_setup_macs()
 		[ -n "$label_mac" ] || return
 		ucidef_set_interface_macaddr "lan" "$label_mac"
 		ucidef_set_label_macaddr "$label_mac"
+		;;
+	tplink,eap650-wall-v1)
+		label_mac=$(get_mac_binary /tmp/factory_data/default-mac 0)
+		[ -n "$label_mac" ] || return
+		ucidef_set_interface_macaddr "lan" "$label_mac"
+		ucidef_set_label_macaddr "$label_mac"
+		# gmac1 has no nvmem MAC source, so stmmac would randomise the
+		# DSA conduit's address on every boot - pin it to the label MAC
+		ucidef_set_network_device_mac "eth0" "$label_mac"
 		;;
 	esac
 }
